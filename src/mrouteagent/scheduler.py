@@ -59,6 +59,8 @@ class Scheduler:
         # for callers waiting at a full model's concurrency limit.
         self.in_flight: dict[int, int] = {}
         self._slots: dict[int, asyncio.Event] = {}
+        # Consecutive failure streak per model id for exponential cooldown backoff.
+        self._consecutive_failures: dict[int, int] = {}
         # Exchange counts (ADR 0063), speeds and delivery averages per model
         # label, as of the last full pass.
         self._usage: tuple[dict[str, int], dict[str, float], dict[str, float]] | None = None
@@ -278,9 +280,42 @@ class Scheduler:
         return min(enabled, key=lambda m: (m["cooldown_until"], second(m)), default=None)
 
     # -- cooldown -----------------------------------------------------------
-    def mark_failed(self, model_id: int, error: str) -> float:
-        """Put a model into cooldown for every task. Returns when the cooldown ends."""
-        until = time.time() + float(self.db.get_setting("cooldown_s"))
+    def record_success(self, model_id: int) -> None:
+        """Reset a model's consecutive failure streak after a successful call."""
+        self._consecutive_failures.pop(model_id, None)
+
+    def cooldown_seconds(self, model_id: int, status: int | None = None,
+                         retry_after: float | None = None) -> float:
+        """Compute tiered cooldown duration (seconds) based on HTTP status and failure streak.
+
+        - 400 / 422 (bad request / validation / context shape): 0s (never poison a healthy
+          model globally for a single turn's bad payload).
+        - 429 (rate limit): honors Retry-After header when present, else short exponential
+          backoff starting at 30s (30s -> 60s -> 120s ... capped by `cooldown_s`).
+        - 5xx (transient upstream error): short exponential backoff starting at 60s
+          (60s -> 120s -> 240s ... capped by `cooldown_s`).
+        - 401 / 403 / other 4xx / exhausted network retries: full `cooldown_s`.
+        """
+        if status in (400, 422):
+            return 0.0
+        cap = max(0.0, float(self.db.get_setting("cooldown_s")))
+        streak = self._consecutive_failures.get(model_id, 0) + 1
+        self._consecutive_failures[model_id] = streak
+        if status == 429:
+            if retry_after is not None and retry_after > 0:
+                return min(cap, max(5.0, float(retry_after)))
+            return min(cap, 30.0 * (2 ** (streak - 1)))
+        if status is not None and 500 <= status < 600:
+            return min(cap, 60.0 * (2 ** (streak - 1)))
+        return cap
+
+    def mark_failed(self, model_id: int, error: str, *, status: int | None = None,
+                    retry_after: float | None = None) -> float:
+        """Put a model into tiered cooldown. Returns when the cooldown ends (0 when skipped)."""
+        secs = self.cooldown_seconds(model_id, status=status, retry_after=retry_after)
+        if secs <= 0:
+            return 0.0
+        until = time.time() + secs
         self.db.execute(
             "UPDATE models SET cooldown_until = ?, last_error = ? WHERE id = ?",
             (until, error[:1000], model_id),
@@ -288,4 +323,5 @@ class Scheduler:
         return until
 
     def clear_cooldown(self, model_id: int) -> None:
+        self._consecutive_failures.pop(model_id, None)
         self.db.execute("UPDATE models SET cooldown_until = 0 WHERE id = ?", (model_id,))

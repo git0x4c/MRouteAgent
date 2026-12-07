@@ -6,6 +6,8 @@ cited as path:line.
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
 import os
 import unicodedata
 from pathlib import Path
@@ -14,6 +16,9 @@ from .base import Tool, ToolContext, ToolError
 
 MAX_LINES = 2000
 MAX_BYTES = 50 * 1024
+DIFF_MAX_LINES = 30
+CLOSEST_MATCH_THRESHOLD = 0.6
+CLOSEST_MATCH_MAX_FILE_LINES = 5000
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
 _file_locks: dict[str, asyncio.Lock] = {}
@@ -30,6 +35,41 @@ def _lock_for(path: Path) -> asyncio.Lock:
     """Writes and edits to one file are serialized, across tasks too."""
     key = os.path.normcase(os.path.abspath(path))
     return _file_locks.setdefault(key, asyncio.Lock())
+
+
+def _file_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _fingerprint(path: Path, raw: bytes) -> tuple[int, int, str]:
+    st = path.stat()
+    return (st.st_mtime_ns, st.st_size, hashlib.sha1(raw).hexdigest())
+
+
+def _record_fingerprint(ctx: ToolContext, path: Path, raw: bytes) -> None:
+    try:
+        ctx.read_fingerprints[_file_key(path)] = _fingerprint(path, raw)
+    except OSError:
+        pass
+
+
+def _check_not_stale(ctx: ToolContext, path: Path) -> None:
+    """Reject writing/editing a file if its disk content changed after this turn last read it."""
+    recorded = ctx.read_fingerprints.get(_file_key(path))
+    if recorded is None or not path.is_file():
+        return
+    try:
+        st = path.stat()
+        if (st.st_mtime_ns, st.st_size) == (recorded[0], recorded[1]):
+            return
+        current_sha = hashlib.sha1(path.read_bytes()).hexdigest()
+    except OSError:
+        return
+    if current_sha != recorded[2]:
+        raise ToolError(
+            f"{path} was modified on disk since you last read it. "
+            f"Call read on {path} again before editing or overwriting it."
+        )
 
 
 def _fmt_size(n: int) -> str:
@@ -50,6 +90,7 @@ async def read(args: dict, ctx: ToolContext) -> str:
     raw = await asyncio.to_thread(path.read_bytes)
     if b"\0" in raw[:8192]:
         raise ToolError(f"{path} looks like a binary file ({_fmt_size(len(raw))}); read cannot show it.")
+    _record_fingerprint(ctx, path, raw)
     text = raw.decode("utf-8-sig", "replace")
     lines = text.split("\n")
     if lines and lines[-1] == "":
@@ -101,12 +142,16 @@ async def write(args: dict, ctx: ToolContext) -> str:
     path = resolve_path(ctx.cwd, args["path"])
     content = args["content"]
     async with _lock_for(path):
-        def _do() -> None:
+        def _do() -> bytes:
+            _check_not_stale(ctx, path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "w", encoding="utf-8", newline="") as f:
-                f.write(content)
-        await asyncio.to_thread(_do)
-    return f"Successfully wrote {len(content.encode('utf-8'))} bytes to {path}"
+            data = content.encode("utf-8")
+            with open(path, "wb") as f:
+                f.write(data)
+            return data
+        encoded = await asyncio.to_thread(_do)
+        _record_fingerprint(ctx, path, encoded)
+    return f"Successfully wrote {len(encoded)} bytes to {path}"
 
 
 # -- edit ------------------------------------------------------------------
@@ -153,6 +198,51 @@ def _fuzzy_spans(content: str, old: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _closest_snippet(content: str, old: str, path: str, context: int = 3) -> str:
+    """Locate the closest matching line window when exact/fuzzy oldText fails."""
+    lines = content.split("\n")
+    if not lines or len(lines) > CLOSEST_MATCH_MAX_FILE_LINES:
+        return ""
+    want = old.split("\n")
+    while want and want[-1] == "":
+        want.pop()
+    if not want:
+        return ""
+    win = len(want)
+    want_norm = "\n".join(_fuzzy_line(ln) for ln in want)
+    have_norm = [_fuzzy_line(ln) for ln in lines]
+    best_ratio = 0.0
+    best_i = -1
+    max_start = max(1, len(lines) - win + 1)
+    for i in range(max_start):
+        cand_norm = "\n".join(have_norm[i:i + win])
+        ratio = difflib.SequenceMatcher(None, want_norm, cand_norm).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_i = i
+    if best_ratio < CLOSEST_MATCH_THRESHOLD or best_i < 0:
+        return ""
+    lo = max(0, best_i - context)
+    hi = min(len(lines), best_i + win + context)
+    if hi - lo > 25:
+        hi = lo + 25
+    numbered = "\n".join(f"{idx + 1}\t{lines[idx]}" for idx in range(lo, hi))
+    return (f"\n\nClosest match in {path} (lines {best_i + 1}-{min(len(lines), best_i + win)}, "
+            f"{best_ratio:.0%} similar):\n{numbered}")
+
+
+def _compact_diff(before: str, after: str, max_lines: int = DIFF_MAX_LINES) -> str:
+    """Return a concise unified diff snippet for edit confirmation."""
+    raw = list(difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=2))
+    body = raw[2:] if len(raw) >= 2 and raw[0].startswith("---") and raw[1].startswith("+++") else raw
+    if not body:
+        return ""
+    if len(body) > max_lines:
+        omitted = len(body) - max_lines
+        body = body[:max_lines] + [f"... ({omitted} more diff line(s) omitted)"]
+    return "\n".join(body)
+
+
 def apply_edits(content: str, edits: list[dict], path: str) -> tuple[str, int, list[int]]:
     """Apply edits to LF-normalized content. Every oldText is matched against the
     original content, must match exactly one region, and regions must not overlap.
@@ -173,9 +263,10 @@ def apply_edits(content: str, edits: list[dict], path: str) -> tuple[str, int, l
             if hits and new.endswith("\n") and old.endswith("\n"):
                 new = new[:-1]  # the fuzzy span excludes the final newline
         if not hits:
+            hint = _closest_snippet(content, old, path)
             raise ToolError(
                 f"Could not find {label} in {path}. The oldText must match exactly including all "
-                f"whitespace and newlines, and must not include the line-number prefix shown by read."
+                f"whitespace and newlines, and must not include the line-number prefix shown by read.{hint}"
             )
         if len(hits) > 1:
             raise ToolError(
@@ -237,23 +328,27 @@ async def edit(args: dict, ctx: ToolContext) -> str:
     if not path.is_file():
         raise ToolError(f"File not found: {path}")
     async with _lock_for(path):
-        def _do() -> tuple[int, list[int]]:
+        def _do() -> tuple[int, list[int], str, bytes]:
+            _check_not_stale(ctx, path)
             raw = path.read_bytes()
             bom = raw.startswith(b"\xef\xbb\xbf")
             text = raw.decode("utf-8-sig")
             crlf = "\r\n" in text
-            result, count, starts = apply_edits(text.replace("\r\n", "\n"), edits, str(path))
-            if crlf:
-                result = result.replace("\n", "\r\n")
-            data = result.encode("utf-8")
-            path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + data)
-            return count, starts
+            normalized = text.replace("\r\n", "\n")
+            result, count, starts = apply_edits(normalized, edits, str(path))
+            diff = _compact_diff(normalized, result)
+            out_text = result.replace("\n", "\r\n") if crlf else result
+            final_bytes = (b"\xef\xbb\xbf" if bom else b"") + out_text.encode("utf-8")
+            path.write_bytes(final_bytes)
+            return count, starts, diff, final_bytes
         try:
-            count, starts = await asyncio.to_thread(_do)
+            count, starts, diff, final_bytes = await asyncio.to_thread(_do)
         except UnicodeDecodeError as e:
             raise ToolError(f"{path} is not valid UTF-8 text; edit cannot change it.") from e
+        _record_fingerprint(ctx, path, final_bytes)
     where = f"line {starts[0]}" if count == 1 else "lines " + ", ".join(map(str, starts))
-    return f"Successfully replaced {count} block(s) in {path} ({where})."
+    msg = f"Successfully replaced {count} block(s) in {path} ({where})."
+    return f"{msg}\n\n{diff}" if diff else msg
 
 
 TOOLS = [

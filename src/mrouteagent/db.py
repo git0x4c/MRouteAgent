@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS models (
   effort_value TEXT NOT NULL DEFAULT '',
   vision INTEGER NOT NULL DEFAULT 0,
   cache_strategy TEXT NOT NULL DEFAULT 'auto',
+  first_token_timeout_s REAL,
+  idle_timeout_s REAL,
   enabled INTEGER NOT NULL DEFAULT 1,
   cooldown_until REAL NOT NULL DEFAULT 0,
   last_error TEXT NOT NULL DEFAULT '',
@@ -509,6 +511,11 @@ class Database:
         # Prompt cache protocol strategy per model: auto | openai_key | anthropic | off.
         if model_cols and "cache_strategy" not in model_cols:
             self._conn.execute("ALTER TABLE models ADD COLUMN cache_strategy TEXT NOT NULL DEFAULT 'auto'")
+        # Per-model timeout overrides (NULL = inherit global first_token_timeout_s / idle_timeout_s).
+        if model_cols and "first_token_timeout_s" not in model_cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN first_token_timeout_s REAL")
+        if model_cols and "idle_timeout_s" not in model_cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN idle_timeout_s REAL")
         # The model's prices for the estimated bill (ADR 0105); the default table fills them once at start.
         if model_cols and "price_input" not in model_cols:
             for col in ("price_input", "price_output", "price_cache"):

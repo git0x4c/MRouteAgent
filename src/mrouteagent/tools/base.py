@@ -26,6 +26,9 @@ class ToolContext:
     # Deferred downstream MCP tool state for this turn (populated by Agent.toolset
     # when downstream MCP tools exceed mcp_defer_threshold).
     mcp_deferred: dict[str, Any] | None = None
+    # Fingerprints of files read/written in this turn (normalized path -> (mtime_ns, size, sha1))
+    # to detect stale reads / concurrent overwrites before mutating files on disk.
+    read_fingerprints: dict[str, tuple[int, int, str]] = field(default_factory=dict)
 
 
 @dataclass

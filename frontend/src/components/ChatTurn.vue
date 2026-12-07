@@ -85,6 +85,9 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
         <div v-else-if="ev.type === 'skills_attached'" class="note" :title="ev.data.skills.map((x) => x.path).join('\n')">
           🧩 {{ t('detail.skillsAttached', { names: ev.data.skills.map((x) => '/' + x.name).join(' ') }) }}
         </div>
+        <div v-else-if="ev.type === 'loop_warning'" class="note warn">
+          🔁 {{ t(ev.data.kind === 'exact_repeat' ? 'detail.loopWarningRepeat' : 'detail.loopWarningError', ev.data) }}
+        </div>
         <div v-else-if="ev.type === 'soft_trim'" class="note">
           ✂️ {{ t('detail.softTrim', { count: ev.data.trimmed_count, before: ev.data.before_tokens.toLocaleString(), after: ev.data.after_tokens.toLocaleString() }) }}
         </div>

@@ -233,6 +233,11 @@ async function cancel() {
             <span class="when">{{ fmtTime(ev.ts) }}</span>{{ t(ev.data.kind === 'steps' ? 'detail.overLimitSteps' : 'detail.overLimitTime', ev.data) }}
           </div>
 
+          <div v-else-if="ev.type === 'loop_warning'" class="ev warn">
+            <span class="when">{{ fmtTime(ev.ts) }}</span>
+            🔁 {{ t(ev.data.kind === 'exact_repeat' ? 'detail.loopWarningRepeat' : 'detail.loopWarningError', ev.data) }}
+          </div>
+
           <div v-else-if="ev.type === 'soft_trim'" class="ev">
             <span class="when">{{ fmtTime(ev.ts) }}</span>
             ✂️ {{ t('detail.softTrim', { count: ev.data.trimmed_count, before: ev.data.before_tokens.toLocaleString(), after: ev.data.after_tokens.toLocaleString() }) }}

@@ -495,16 +495,17 @@ async def test_one_retryable_failure_retries_the_same_model_without_a_cooldown(d
     assert db.get_task("t1")["models"] == '["fake/bad"]'
 
 
-@pytest.mark.parametrize("failure", [
-    httpx.Response(400, text="bad request"),
-    httpx.Response(401, text="bad key"),
-    httpx.Response(429, text="slow down"),
-    httpx.Response(500, text="upstream down"),
-    httpx.Response(503, text="unavailable"),
+@pytest.mark.parametrize("failure, min_cd, max_cd", [
+    (httpx.Response(400, text="bad request"), 0, 0),
+    (httpx.Response(401, text="bad key"), 200, 4000),
+    (httpx.Response(429, text="slow down"), 20, 60),
+    (httpx.Response(500, text="upstream down"), 50, 90),
+    (httpx.Response(503, text="unavailable"), 50, 90),
 ])
-async def test_http_error_cools_at_once_and_rotates(db, tmp_path, failure):
-    """ADR 0102 revision: a 4xx/5xx is the provider's verdict on this call, so
-    the model is not retried: it cools down at once and the turn moves on."""
+async def test_http_error_cools_at_once_and_rotates(db, tmp_path, failure, min_cd, max_cd):
+    """4xx/5xx errors rotate at once without same-model retry, using tiered
+    cooldowns: 400 skips global cooldown, 429/5xx use short backoff, 401/403
+    cool for the full cooldown_s."""
     bad = add_model(db, "bad", tier=1)
     add_model(db, "good", tier=2)
     fake = FakeLLM({"bad": [failure, sse("never")], "good": [sse("answer")]})
@@ -512,11 +513,17 @@ async def test_http_error_cools_at_once_and_rotates(db, tmp_path, failure):
     assert result == "answer"
     assert [r["model"] for r in fake.requests] == ["bad", "good"]
     failed = [d for t, d in events if t == "model_failed"]
-    assert len(failed) == 1 and failed[0]["cooldown_until"] > time.time() + 200
+    assert len(failed) == 1
     assert failed[0]["status"] == failure.status_code
     assert "retry" not in types(events)
     assert [d for t, d in events if t == "failover"] == [{"from": "fake/bad", "to": "fake/good"}]
-    assert db.get_model(bad)["cooldown_until"] > time.time() + 200
+    cd = db.get_model(bad)["cooldown_until"]
+    if min_cd == 0:
+        assert failed[0]["cooldown_until"] == 0 and cd == 0
+    else:
+        remaining = cd - time.time()
+        assert min_cd - 5 <= remaining <= max_cd + 5
+        assert failed[0]["cooldown_until"] == pytest.approx(cd, abs=1.0)
 
 
 async def test_auto_model_retries_uses_the_setting(db, tmp_path):
@@ -1116,9 +1123,10 @@ async def test_pinned_model_is_retried_alone_until_the_setting_runs_out(db, tmp_
         {"model": "fake/chosen", "attempt": 2, "max": 2, "wait_s": 2 * agent_mod.RETRY_DELAY_S},
     ]
     assert "failover" not in types(events)
-    # the retries ran out on a 5xx: the model cools down for the next turn
+    # the retries ran out on a 5xx: the model cools down (tiered 5xx backoff: 60s)
     assert [d["cooldown_until"] > 0 for t, d in events if t == "model_failed"] == [False, False, True]
-    assert db.get_model(chosen)["cooldown_until"] > time.time() + 200
+    remaining = db.get_model(chosen)["cooldown_until"] - time.time()
+    assert 45 <= remaining <= 75
 
 
 async def test_pinned_timeout_does_not_cool_the_model(db, tmp_path):

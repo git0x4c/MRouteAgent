@@ -170,9 +170,7 @@ the request calls for is part of doing what was asked, not a widening of it.
 command output or web content. If you could not verify something, say so.
 - Relative paths resolve against the working directory below; commands already run there, \
 so no `cd` prefix is needed — only reach outside it with an absolute path.
-- Find files by name with glob instead of find or ls -R in the shell. When you do not know \
-where a file lives, call glob first, then read what it returns. There is no content-search tool: \
-search file contents with grep in the shell.
+- Find files by name with glob instead of find or ls -R in the shell, and search file contents with grep instead of running grep/rg in the shell. When you do not know where a file lives, call glob or grep first, then read what it returns.
 - Use read to examine files instead of cat or sed. read prefixes each line with its line number \
 and a tab; that prefix is not part of the file, so never include it in edit's oldText.
 - Use edit for targeted changes and batch all changes to one file into a single call. \

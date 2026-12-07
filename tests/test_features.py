@@ -249,7 +249,7 @@ async def test_glob_lists_newest_first_and_reports_truncation(tree, tmp_path):
 
 def test_search_tools_are_builtin():
     names = [t.name for t in builtin_tools({})]
-    assert "glob" in names and "grep" not in names and "read" in names
+    assert "glob" in names and "grep" in names and "read" in names
 
 
 # -- project instructions ---------------------------------------------------------------

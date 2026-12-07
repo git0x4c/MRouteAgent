@@ -229,9 +229,9 @@ const badPrice = (key) => Number.isNaN(priceValue(modelForm.value?.[key]))
 
 function editModel(m) {
   modelForm.value = m
-    ? { cache_strategy: 'auto', ...m }
+    ? { cache_strategy: 'auto', first_token_timeout_s: null, idle_timeout_s: null, ...m }
     // A new model lands in the least preferred tier, wherever that is now.
-    : { id: null, provider_id: providers.value[0]?.id, model: '', label: '', tier: 99, context_window: 128000, max_output_tokens: null, concurrency: 0, effort_param: '', effort_value: '', vision: false, cache_strategy: 'auto', enabled: true, price_input: null, price_output: null, price_cache: null }
+    : { id: null, provider_id: providers.value[0]?.id, model: '', label: '', tier: 99, context_window: 128000, max_output_tokens: null, concurrency: 0, effort_param: '', effort_value: '', vision: false, cache_strategy: 'auto', first_token_timeout_s: null, idle_timeout_s: null, enabled: true, price_input: null, price_output: null, price_cache: null }
   // Each dialog opens with a clean list; the list loads only when asked for.
   avail.open = false; avail.items = []; avail.error = ''; avail.filter = ''; avail.loadedFor = 0
   price.touched = !!m && m.price_input != null
@@ -255,6 +255,8 @@ async function saveModel() {
     effort_param: f.effort_param || '', effort_value: f.effort_param ? (f.effort_value || '') : '',
     vision: !!f.vision, // ticked by hand only: the test button does not probe it (ADR 0053)
     cache_strategy: f.cache_strategy || 'auto',
+    first_token_timeout_s: f.first_token_timeout_s ? Number(f.first_token_timeout_s) : null,
+    idle_timeout_s: f.idle_timeout_s ? Number(f.idle_timeout_s) : null,
     enabled: f.enabled,
     price_input: priceValue(f.price_input), price_output: priceValue(f.price_output), price_cache: priceValue(f.price_cache),
   }
@@ -519,6 +521,17 @@ async function test(m) {
         </select>
         <p class="hint">{{ t('models.cacheStrategyHint') }}</p>
       </label>
+      <div class="grid2">
+        <label class="field">
+          <span>{{ t('models.firstTokenTimeout') }} <span class="muted small">({{ t('models.optional') }})</span></span>
+          <input v-model="modelForm.first_token_timeout_s" type="number" min="1" step="any" />
+        </label>
+        <label class="field">
+          <span>{{ t('models.idleTimeout') }} <span class="muted small">({{ t('models.optional') }})</span></span>
+          <input v-model="modelForm.idle_timeout_s" type="number" min="1" step="any" />
+        </label>
+      </div>
+      <p class="hint" style="margin: -6px 0 12px">{{ t('models.timeoutOverrideHint') }}</p>
       <span class="field-label" style="display: block; font-weight: 600; margin-bottom: 4px">{{ t('models.price', { unit }) }}</span>
       <p v-if="formMagpie" class="hint" style="margin: 0 0 12px">{{ t('models.priceMagpieHint') }}</p>
       <template v-else>

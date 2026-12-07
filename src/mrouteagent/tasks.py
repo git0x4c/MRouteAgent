@@ -33,7 +33,8 @@ RESTART_REASON = "Interrupted by a service restart."
 # Bounds of a generated conclusion (ADR 0101, 0103). The captured text is only
 # a tail: a model call cancelled mid-stream never produces a complete message.
 CONCLUSION_TAIL_CHARS = 4000
-CONCLUSION_EVIDENCE_CHARS = 8000
+CONCLUSION_EVIDENCE_CHARS = 12000
+CONCLUSION_TIMELINE_CHARS = 3500
 CONCLUSION_GOAL_CHARS = 4000
 CONCLUSION_LAST_CONTENT_CHARS = 2000
 CONCLUSION_TOOL_ARGS_CHARS = 500
@@ -607,12 +608,42 @@ class TaskManager:
         text = str(text or "")
         return text if len(text) <= limit else text[:limit] + "\n[... clipped ...]"
 
+    @staticmethod
+    def _brief_call_arg(name: str, raw_args: Any) -> str:
+        text = str(raw_args or "").strip()
+        if not text:
+            return ""
+        try:
+            obj = json.loads(text) if isinstance(raw_args, str) else raw_args
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            for key in ("path", "command", "pattern", "query", "url", "urls"):
+                val = obj.get(key)
+                if val:
+                    s = ", ".join(str(x) for x in val[:2]) if isinstance(val, list) else " ".join(str(val).split())
+                    return (s[:77] + "...") if len(s) > 80 else s
+        flat = " ".join(text.split())
+        return (flat[:77] + "...") if len(flat) > 80 else flat
+
     def _conclusion_snapshot(self, task: dict, events: list[dict]) -> str:
-        """The bounded material the conclusion writer gets: goal, state, the streamed
-        tail, the last completed model call and the few tool results after it."""
-        receipt = task["id"]
-        last_call = next((e for e in reversed(events) if e["type"] == "llm_call"), None)
-        results = [e for e in events if e["type"] == "tool_result"][-CONCLUSION_MAX_TOOL_RESULTS:]
+        """Full-timeline bounded material for the conclusion writer:
+        - goal & state
+        - chronological timeline summary of every earlier round (assistant notes,
+          tool actions & pass/fail outcomes) plus modified files list
+        - detailed last model call and recent tool results."""
+        llm_calls = [e for e in events if e["type"] == "llm_call"]
+        last_call = llm_calls[-1] if llm_calls else None
+        results_by_id: dict[str, dict] = {}
+        all_results: list[dict] = []
+        for e in events:
+            if e["type"] == "tool_result":
+                all_results.append(e)
+                data = e.get("data") or {}
+                if data.get("id"):
+                    results_by_id[str(data["id"])] = data
+        results = all_results[-CONCLUSION_MAX_TOOL_RESULTS:]
+
         begun = float(task.get("started_at") or 0)
         blocks = [
             "<task_goal>", self._clip(task["instruction"], CONCLUSION_GOAL_CHARS), "</task_goal>",
@@ -624,6 +655,50 @@ class TaskManager:
         ] + ([f"error: {self._clip(task['error'], CONCLUSION_TAIL_CHARS)}"] if task.get("error") else []) + [
             "</task_state>",
         ]
+
+        modified_files: list[str] = []
+        timeline_lines: list[str] = []
+        for step_no, ev in enumerate(llm_calls, 1):
+            data = ev.get("data") or {}
+            text = " ".join(str(data.get("content") or "").split())
+            tcs = data.get("tool_calls") or []
+            action_parts: list[str] = []
+            for tc in tcs[:CONCLUSION_MAX_TOOL_CALLS]:
+                fn = tc.get("function") or tc
+                name = str(fn.get("name") or tc.get("name") or "?")
+                raw_args = fn.get("arguments") or tc.get("arguments") or ""
+                cid = str(tc.get("id") or "")
+                res = results_by_id.get(cid)
+                outcome = ("error" if res.get("is_error") else "ok") if res is not None else "pending"
+                brief = self._brief_call_arg(name, raw_args)
+                action_parts.append(f"{name}({brief})->{outcome}" if brief else f"{name}->{outcome}")
+                if name in ("write", "edit") and outcome == "ok":
+                    try:
+                        parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                        p = str((parsed or {}).get("path") or "").strip()
+                        if p and p not in modified_files:
+                            modified_files.append(p)
+                    except ValueError:
+                        pass
+            if ev is last_call:
+                continue  # shown in full under <last_model_call>
+            line_bits = [f"step {step_no}:"]
+            if text:
+                line_bits.append(text[:200] + ("..." if len(text) > 200 else ""))
+            if action_parts:
+                line_bits.append("[" + "; ".join(action_parts) + "]")
+            if len(line_bits) > 1:
+                timeline_lines.append(" ".join(line_bits))
+
+        if modified_files:
+            blocks += ["<modified_files>", "\n".join(modified_files[:40]), "</modified_files>"]
+        if timeline_lines:
+            timeline = "\n".join(timeline_lines)
+            if len(timeline) > CONCLUSION_TIMELINE_CHARS:
+                half = CONCLUSION_TIMELINE_CHARS // 2
+                timeline = timeline[:half] + "\n[... middle steps omitted ...]\n" + timeline[-half:]
+            blocks += ["<timeline_summary>", timeline, "</timeline_summary>"]
+
         if last_call:
             data = last_call.get("data") or {}
             blocks += ["<last_model_call>",

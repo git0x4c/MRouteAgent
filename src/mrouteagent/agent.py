@@ -677,6 +677,98 @@ def soft_trim_messages(
     return (out, trimmed) if trimmed else (messages, 0)
 
 
+# Loop / doom-loop detection: catches repeated identical tool calls or
+# consecutive tool error streaks and injects a cache-friendly steering nudge.
+LOOP_EXACT_REPEAT = 3
+LOOP_ERROR_STREAK = 4
+LOOP_WINDOW = 8
+LOOP_MAX_WARNINGS = 2
+_POLLING_TOOLS = frozenset({
+    "bash_output", "powershell_output", "image_status", "video_status",
+    model_tool_name("wait"), model_tool_name("status"), "wait", "status",
+})
+
+
+def _canonical_args_hash(raw_args: str) -> str:
+    try:
+        obj = json.loads(raw_args) if raw_args and raw_args.strip() else {}
+        norm = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except ValueError:
+        norm = (raw_args or "").strip()
+    return hashlib.sha1(norm.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+class LoopDetector:
+    """Tracks recent tool invocations in one turn and flags doom-loops."""
+
+    def __init__(self, *, exact_repeat: int = LOOP_EXACT_REPEAT,
+                 error_streak: int = LOOP_ERROR_STREAK,
+                 max_warnings: int = LOOP_MAX_WARNINGS):
+        self.exact_repeat = exact_repeat
+        self.error_streak = error_streak
+        self.max_warnings = max_warnings
+        self.warnings = 0
+        self._recent: list[tuple[str, str]] = []
+        self._err_tool = ""
+        self._err_count = 0
+
+    def record(self, step_calls: list[tuple[str, str, bool]]) -> dict | None:
+        """Feed `[(tool_name, raw_args, is_error), ...]` for one step.
+
+        Returns a warning dict `{"kind", "tool", "count"}` when a loop is
+        detected (at most `max_warnings` times per turn), else None.
+        """
+        if self.warnings >= self.max_warnings or not step_calls:
+            return None
+        step_fps: list[tuple[str, str]] = []
+        for name, raw_args, is_error in step_calls:
+            if name not in _POLLING_TOOLS:
+                fp = (name, _canonical_args_hash(raw_args))
+                self._recent.append(fp)
+                step_fps.append(fp)
+            if is_error:
+                if name == self._err_tool:
+                    self._err_count += 1
+                else:
+                    self._err_tool = name
+                    self._err_count = 1
+            else:
+                # Any successful call breaks a pure error streak for that tool,
+                # and a successful edit/write resets error tracking altogether.
+                if name in ("edit", "write") or name == self._err_tool:
+                    self._err_tool = ""
+                    self._err_count = 0
+        if len(self._recent) > LOOP_WINDOW:
+            self._recent = self._recent[-LOOP_WINDOW:]
+
+        for fp in dict.fromkeys(step_fps):
+            cnt = self._recent.count(fp)
+            if cnt >= self.exact_repeat:
+                self.warnings += 1
+                self._recent.clear()
+                self._err_tool = ""
+                self._err_count = 0
+                return {"kind": "exact_repeat", "tool": fp[0], "count": cnt}
+
+        if self._err_tool and self._err_count >= self.error_streak:
+            info = {"kind": "error_streak", "tool": self._err_tool, "count": self._err_count}
+            self.warnings += 1
+            self._recent.clear()
+            self._err_tool = ""
+            self._err_count = 0
+            return info
+        return None
+
+
+def _loop_warning_message(info: dict) -> str:
+    if info["kind"] == "exact_repeat":
+        return (f"[Loop detected: you called `{info['tool']}` {info['count']} times with identical arguments. "
+                "Stop repeating the same call; inspect the earlier output, re-read the relevant section if needed, "
+                "and try a different approach or report the blocker.]")
+    return (f"[Loop detected: `{info['tool']}` failed {info['count']} times in a row. "
+            "Pause and diagnose the root cause from the error messages instead of retrying the same pattern.]")
+
+
 class Agent:
     def __init__(self, db: Database, scheduler: Scheduler, downstream: DownstreamManager | None = None,
                  http_client: httpx.AsyncClient | None = None, project_mcp=None):
@@ -1330,10 +1422,13 @@ class Agent:
         ran = lambda: runclock.now() - since  # seconds this turn has run
         clean = [True]
         shown = emit
+        step_errors: dict[str, bool] = {}
 
         def emit(type_: str, data: dict) -> None:
             if voids_delivery(type_, data):
                 clean[0] = False
+            if type_ == "tool_result" and data.get("id"):
+                step_errors[str(data["id"])] = bool(data.get("is_error"))
             shown(type_, data)
 
         # What this turn talks with, from the session (tasks always draw from
@@ -1410,6 +1505,7 @@ class Agent:
         threshold = compaction_threshold(session, mode, settings)
 
         soft_trimmed_at_len = 0
+        loop_detector = LoopDetector()
 
         def switch(new: dict) -> None:
             nonlocal model
@@ -1474,6 +1570,7 @@ class Agent:
                 base_tokens = llm.estimate_message_tokens(messages, images, images.sees(model)) + tools_tokens
                 base_index = len(messages)
                 soft_trimmed_at_len = 0
+                loop_detector = LoopDetector()
                 just_compacted = True
                 emit("compaction", {"model": model_label(summarizer), "before_tokens": used,
                                     "after_tokens": base_tokens, "summary": summary,
@@ -1512,10 +1609,11 @@ class Agent:
                 switch(slot_model)
                 continue  # re-check the context against the new model's window
             call_model = model
+            first_to, idle_to = llm.model_timeouts(call_model, settings)
             try:
                 resp = await llm.chat(
-                    call_model, messages, schemas, idle_timeout=float(settings["idle_timeout_s"]),
-                    first_token_timeout=float(settings["first_token_timeout_s"]),
+                    call_model, messages, schemas, idle_timeout=idle_to,
+                    first_token_timeout=first_to,
                     client=self.http,
                     session_id=task.get("session_id") or task["id"],
                     on_delta=lambda kind, text: emit("delta", {"kind": kind, "text": text}),
@@ -1525,7 +1623,7 @@ class Agent:
                 emit("delta", {"kind": "reset", "text": ""})  # drop whatever was streamed from the failed call
                 if pinned_id:  # no failover on a pinned model: retry it alone
                     model = await self._retry_pinned(call_model, str(e), emit, retry, timeout=e.timeout,
-                                                     status=e.status)
+                                                     status=e.status, retry_after=e.retry_after)
                     if model is None:
                         calls = int(self.db.get_setting("pinned_model_retries") or 0) + 1
                         raise TaskFailed(f"The pinned model {model_label(call_model)} failed {calls} times; "
@@ -1533,7 +1631,8 @@ class Agent:
                     continue
                 needed = math.ceil(used / threshold) if used and threshold > 0 else 0
                 model = await self._fail_over(model, str(e), emit, retry, order=order, vision=vision,
-                                              timeout=e.timeout, context_needed=needed, status=e.status)
+                                              timeout=e.timeout, context_needed=needed, status=e.status,
+                                              retry_after=e.retry_after)
                 switch(model)
                 continue
             finally:
@@ -1634,12 +1733,22 @@ class Agent:
             # What the model saw in this call, so view_image does not send it again (ADR 0053).
             images.visible = ({i for m in messages for i in (m.get("_images") or [])}
                               if images.sees(model) else set())
+            step_errors.clear()
             results = await asyncio.gather(*(self._run_call(c, handlers, emit, images) for c in calls))
             for call, (text, image_ids) in zip(calls, results):
                 result = {"role": "tool", "tool_call_id": call["id"], "content": text}
                 if image_ids:
                     result["_images"] = image_ids  # expanded per model when sent (ADR 0053)
                 messages.append(result)
+            # Loop detection: nudge the model if it is repeating identical calls
+            # or hitting consecutive errors without progress.
+            loop_info = loop_detector.record([
+                (c["function"]["name"], c["function"].get("arguments") or "", step_errors.get(c["id"], False))
+                for c in calls
+            ])
+            if loop_info:
+                emit("loop_warning", loop_info)
+                messages.append({"role": "user", "content": _loop_warning_message(loop_info)})
             # If load_mcp_tools activated new deferred MCP schemas this step, append
             # them in deterministic order so earlier schemas stay cache-stable.
             if mcp_deferred and mcp_deferred.get("dirty"):
@@ -1735,7 +1844,8 @@ class Agent:
         return model
 
     async def _retry_pinned(self, model: dict, error: str, emit: Emit, retry: dict,
-                            timeout: bool = False, status: int | None = None) -> dict | None:
+                            timeout: bool = False, status: int | None = None,
+                            retry_after: float | None = None) -> dict | None:
         """A pinned model's call failed: retry it alone, as many times as the
         setting says. No failover, and no cooldown while retries remain — the
         choice is the session's. Only when a 4xx/5xx ends the run of retries does
@@ -1746,9 +1856,9 @@ class Agent:
         attempt = retry.get("pinned_used", 0) + 1
         retry["pinned_used"] = attempt
         out_of_retries = attempt > limit
-        until = 0
+        until = 0.0
         if out_of_retries and non_retryable(status):
-            until = self.scheduler.mark_failed(model["id"], error)
+            until = self.scheduler.mark_failed(model["id"], error, status=status, retry_after=retry_after)
         emit("model_failed", {"model": model_label(model), "error": error, "cooldown_until": until,
                               "timeout": timeout, "status": status or 0})
         if out_of_retries:
@@ -1762,24 +1872,24 @@ class Agent:
     async def _fail_over(self, model: dict, error: str, emit: Emit,
                          retry: dict | None = None, order: str | None = None, vision: bool = False,
                          timeout: bool = False, context_needed: int = 0,
-                         compacting: bool = False, status: int | None = None) -> dict:
-        """An automatic call failed. A 4xx/5xx cools the model down at once and
-        rotates; any other failure retries the same model after a short wait, as
-        many times as `auto_model_retries` says, and the failure after the last
-        retry cools it down. Cooling models (and, outside compaction, models too
-        small for the current context) are skipped and do not consume the
-        rotation budget (ADR 0102)."""
+                         compacting: bool = False, status: int | None = None,
+                         retry_after: float | None = None) -> dict:
+        """An automatic call failed. A 4xx/5xx rotates at once with tiered cooldown
+        (400/422 skips global cooldown and only excludes the model for this turn;
+        429/5xx uses short exponential backoff; 401/403 uses full cooldown). Any
+        other failure retries the same model after a short wait up to `auto_model_retries`."""
         retry = retry if retry is not None else {}
         failures = retry.setdefault("failures", {})
         rotated = retry.setdefault("rotated", set())
+        skipped_turn = retry.setdefault("skipped_turn", set())
         retries = int(self.db.get_setting("auto_model_retries") or 1)
         failures_before_cooldown = retries + 1
         n = failures.get(model["id"], 0) + 1
         failures[model["id"]] = n
         fatal = non_retryable(status)
-        until = 0
+        until = 0.0
         if fatal or n >= failures_before_cooldown:
-            until = self.scheduler.mark_failed(model["id"], error)
+            until = self.scheduler.mark_failed(model["id"], error, status=status, retry_after=retry_after)
         emit("model_failed", {"model": model_label(model), "error": error,
                               "cooldown_until": until, "timeout": timeout, "status": status or 0})
         if not fatal and n < failures_before_cooldown:
@@ -1787,10 +1897,11 @@ class Agent:
                            "max": retries, "wait_s": RETRY_DELAY_S})
             await asyncio.sleep(RETRY_DELAY_S)
             return model
+        skipped_turn.add(model["id"])
         limit = max(1, int(self.db.get_setting("auto_failover_models") or 5))
         needed = 0 if compacting else context_needed
         nxt = self.scheduler.pick(order=order, vision=vision, context_needed=needed,
-                                  exclude_ids=rotated)
+                                  exclude_ids=rotated | skipped_turn)
         if nxt is None or 1 + len(rotated) >= limit:
             raise TaskFailed(
                 f"No further model is available for this turn ({1 + len(rotated)}/{limit} tried). "
@@ -1805,6 +1916,7 @@ class Agent:
         retry["used"] = 0
         retry.pop("pinned_used", None)
         retry.setdefault("failures", {})[model["id"]] = 0
+        self.scheduler.record_success(model["id"])
         if model["cooldown_until"] > time.time():
             self.scheduler.clear_cooldown(model["id"])
 
@@ -1899,9 +2011,10 @@ class Agent:
                 use_dedicated = False
                 continue
             call_model = model
+            first_to, idle_to = llm.model_timeouts(call_model, settings)
             try:
-                resp = await llm.chat(call_model, request, req_tools, idle_timeout=float(settings["idle_timeout_s"]),
-                                      first_token_timeout=float(settings["first_token_timeout_s"]),
+                resp = await llm.chat(call_model, request, req_tools, idle_timeout=idle_to,
+                                      first_token_timeout=first_to,
                                       max_tokens=max_tokens, client=self.http,
                                       session_id=(self.db.get_task(task_id) or {}).get("session_id") or task_id,
                                       images=req_images)
@@ -1918,7 +2031,7 @@ class Agent:
                     continue
                 if compact_pinned:  # a pinned model is retried alone, like the main loop
                     nxt = await self._retry_pinned(call_model, str(e), emit, retry or {}, timeout=e.timeout,
-                                                   status=e.status)
+                                                   status=e.status, retry_after=e.retry_after)
                     if nxt is None:
                         calls = int(self.db.get_setting("pinned_model_retries") or 0) + 1
                         raise TaskFailed(f"The pinned model {model_label(call_model)} failed {calls} times; "
@@ -1928,7 +2041,8 @@ class Agent:
                 # look too small for the current context: shrinking it is the
                 # whole point of this step (ADR 0102).
                 model = await self._fail_over(model, str(e), emit, retry, order=order, vision=vision,
-                                              timeout=e.timeout, compacting=True, status=e.status)
+                                              timeout=e.timeout, compacting=True, status=e.status,
+                                              retry_after=e.retry_after)
                 continue
             finally:
                 self.scheduler.release(call_model)
@@ -2006,7 +2120,7 @@ class Agent:
                         raise TaskFailed(f"Summary failed after {switches} switches: {e}") from None
                     switches += 1
                     model = await self._fail_over(call_model, str(e), emit, retry, order=order, timeout=e.timeout,
-                                                  status=e.status)
+                                                  status=e.status, retry_after=e.retry_after)
                     continue
                 finally:
                     self.scheduler.release(call_model)
