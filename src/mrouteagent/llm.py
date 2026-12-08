@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import time
+import urllib.parse
 import uuid
 from typing import Any, Callable
 
@@ -78,6 +79,44 @@ SESSION_HEADER = "x-opencode-session"
 # Per-model prompt cache protocol strategy.
 CACHE_STRATEGIES = ("auto", "openai_key", "anthropic", "off")
 
+# Wire protocols supported by the LLM client.
+API_PROTOCOLS = ("chat_completions", "responses", "anthropic")
+ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_DEFAULT_MAX_TOKENS = 8192
+
+
+def resolve_api_protocol(model: dict) -> str:
+    """Resolve the active wire protocol for `model` (model override -> provider default)."""
+    for key in ("api_protocol", "provider_api_protocol"):
+        raw = str(model.get(key) or "").strip().lower()
+        if raw in API_PROTOCOLS:
+            return raw
+    return "chat_completions"
+
+
+def build_endpoint_url(base_url: str, protocol: str) -> str:
+    """Build the full streaming endpoint URL for `protocol` from a provider's `base_url`.
+
+    - `chat_completions`: appends `/chat/completions` (unless already present).
+    - `responses`: appends `/responses`, or `/v1/responses` when `base_url` has no path.
+    - `anthropic`: appends `/messages`, or `/v1/messages` when `base_url` has no path
+      (matching Anthropic SDK / Claude Code `ANTHROPIC_BASE_URL` conventions).
+    """
+    base = (base_url or "").strip().rstrip("/")
+    if protocol == "responses":
+        if base.endswith("/responses"):
+            return base
+        path = urllib.parse.urlsplit(base).path.rstrip("/")
+        return base + ("/v1/responses" if not path else "/responses")
+    if protocol == "anthropic":
+        if base.endswith("/messages"):
+            return base
+        path = urllib.parse.urlsplit(base).path.rstrip("/")
+        return base + ("/v1/messages" if not path else "/messages")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + "/chat/completions"
+
 
 def resolve_cache_strategy(model: dict) -> str:
     """Resolve the active prompt-caching protocol for `model`.
@@ -86,13 +125,15 @@ def resolve_cache_strategy(model: dict) -> str:
     - 'anthropic': attaches `cache_control: {"type": "ephemeral"}` breakpoints on
       system prompt, last tool definition, and the tail message.
     - 'off': sends neither (relies solely on provider implicit prefix caching).
-    - 'auto': conservatively enables 'anthropic' for Anthropic/OpenRouter-Claude
-      endpoints and 'openai_key' for OpenAI endpoints, leaving generic gateways
-      untouched so strict OpenAI-compatible servers never reject unknown fields.
+    - 'auto': enables 'anthropic' for native Anthropic protocol or Anthropic/
+      OpenRouter-Claude endpoints, and 'openai_key' for OpenAI endpoints,
+      leaving generic gateways untouched so strict servers never reject unknown fields.
     """
     raw = str(model.get("cache_strategy") or "auto").strip().lower()
     if raw in ("openai_key", "anthropic", "off"):
         return raw
+    if resolve_api_protocol(model) == "anthropic":
+        return "anthropic"
     base = str(model.get("base_url") or "").lower()
     name = str(model.get("model") or "").lower()
     if "anthropic" in base or ("openrouter.ai" in base and "claude" in name):
@@ -357,34 +398,26 @@ def wire_messages(messages: list[dict], model: dict | int, images: Any = None) -
     return out
 
 
-async def chat(
+def _parse_data_url(url: str) -> tuple[str, str] | None:
+    """Split a `data:<media_type>;base64,<data>` URL into `(media_type, data)`."""
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return None
+    header, _, payload = url[5:].partition(",")
+    if ";base64" not in header or not payload:
+        return None
+    media_type = header.split(";", 1)[0].strip() or "image/png"
+    return media_type, payload
+
+
+def _build_chat_completions_request(
     model: dict,
-    messages: list[dict],
-    tools: list[dict] | None = None,
+    wire: list[dict],
+    tools: list[dict] | None,
     *,
-    idle_timeout: float = 10.0,
-    first_token_timeout: float | None = None,
-    tool_choice: str | None = None,
-    max_tokens: int | None = None,
-    client: httpx.AsyncClient | None = None,
-    on_delta: Callable[[str, str], None] | None = None,
-    session_id: str | None = None,
-    images: Any = None,
-) -> dict[str, Any]:
-    """Run one streaming chat completion.
-
-    `session_id` names the conversation the call belongs to. It goes out as a
-    request header so a provider can route the calls of one conversation to the
-    same place and reuse its prompt cache; OpenCode Go refuses a request
-    without it (MissingSessionID). A call that belongs to no conversation
-    (the panel's model test) gets an id of its own.
-
-    `images` is the turn's `attachments.TurnImages`: how the images the
-    history carries are sent to this model (see `wire_messages`).
-
-    Returns {"message": assistant message, "usage": {...} | None, "finish_reason": str | None}.
-    """
-    wire = wire_messages(messages, model, images)
+    tool_choice: str | None,
+    max_tokens: int | None,
+    session_id: str | None,
+) -> tuple[dict[str, Any], dict[str, str]]:
     strategy = resolve_cache_strategy(model)
     req_tools = tools
     if strategy == "anthropic":
@@ -410,16 +443,373 @@ async def chat(
 
     headers = {
         "Content-Type": "application/json",
-        # Its own name and version, not an HTTP library's: providers that watch
-        # for coding-agent traffic ask for exactly that.
         "User-Agent": f"mrouteagent/{__version__}",
         SESSION_HEADER: session_id or f"mrouteagent-{uuid.uuid4().hex}",
     }
     key = resolve_api_key(model)
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    return body, headers
 
-    url = model["base_url"].rstrip("/") + "/chat/completions"
+
+def _build_responses_request(
+    model: dict,
+    wire: list[dict],
+    tools: list[dict] | None,
+    *,
+    tool_choice: str | None,
+    max_tokens: int | None,
+    session_id: str | None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    strategy = resolve_cache_strategy(model)
+    system_parts: list[str] = []
+    input_items: list[dict[str, Any]] = []
+
+    for m in wire:
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system":
+            text = _text_of(content)
+            if text:
+                system_parts.append(text)
+            continue
+        if role == "user":
+            parts: list[dict[str, Any]] = []
+            if isinstance(content, str):
+                if content:
+                    parts.append({"type": "input_text", "text": content})
+            elif isinstance(content, list):
+                for p in content:
+                    if not isinstance(p, dict):
+                        continue
+                    ptype = p.get("type")
+                    if ptype == "text" and p.get("text"):
+                        parts.append({"type": "input_text", "text": p["text"]})
+                    elif ptype == "image_url":
+                        url = (p.get("image_url") or {}).get("url")
+                        if url:
+                            parts.append({"type": "input_image", "image_url": url})
+            if not parts:
+                parts.append({"type": "input_text", "text": ""})
+            input_items.append({"type": "message", "role": "user", "content": parts})
+            continue
+        if role == "assistant":
+            text = _text_of(content)
+            if text:
+                input_items.append({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}],
+                })
+            for idx, tc in enumerate(m.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                call_id = tc.get("id") or f"call_{idx}"
+                args = fn.get("arguments")
+                if not isinstance(args, str) or not args.strip():
+                    args = "{}"
+                input_items.append({
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": fn.get("name") or "",
+                    "arguments": args,
+                })
+            continue
+        if role == "tool":
+            input_items.append({
+                "type": "function_call_output",
+                "call_id": m.get("tool_call_id") or "",
+                "output": _text_of(content),
+            })
+
+    body: dict[str, Any] = {
+        "model": model["model"],
+        "input": input_items,
+        "stream": True,
+        "store": False,
+    }
+    if system_parts:
+        body["instructions"] = "\n\n".join(system_parts)
+    if strategy == "openai_key" and session_id:
+        body["prompt_cache_key"] = session_id
+    if tools:
+        resp_tools: list[dict[str, Any]] = []
+        for t in tools:
+            if not isinstance(t, dict):
+                continue
+            fn = t.get("function") if t.get("type") == "function" else None
+            if isinstance(fn, dict):
+                item: dict[str, Any] = {
+                    "type": "function",
+                    "name": fn.get("name") or "",
+                    "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                }
+                if fn.get("description"):
+                    item["description"] = fn["description"]
+                resp_tools.append(item)
+        if resp_tools:
+            body["tools"] = resp_tools
+            if tool_choice:
+                body["tool_choice"] = tool_choice
+    limit = max_tokens or model.get("max_output_tokens")
+    if limit:
+        body["max_output_tokens"] = int(limit)
+
+    param = (model.get("effort_param") or "").strip()
+    val = (model.get("effort_value") or "").strip()
+    if param in ("reasoning_effort", "reasoning") and val:
+        body["reasoning"] = {"effort": val}
+    else:
+        extra = effort_body(model)
+        if extra:
+            body.update(extra)
+
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": f"mrouteagent/{__version__}",
+        SESSION_HEADER: session_id or f"mrouteagent-{uuid.uuid4().hex}",
+    }
+    key = resolve_api_key(model)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return body, headers
+
+
+def _build_anthropic_request(
+    model: dict,
+    wire: list[dict],
+    tools: list[dict] | None,
+    *,
+    tool_choice: str | None,
+    max_tokens: int | None,
+    session_id: str | None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    strategy = resolve_cache_strategy(model)
+    use_cache = strategy == "anthropic"
+    system_parts: list[str] = []
+    out_msgs: list[dict[str, Any]] = []
+
+    def push(role: str, blocks: list[dict[str, Any]]) -> None:
+        if not blocks:
+            return
+        if out_msgs and out_msgs[-1]["role"] == role:
+            out_msgs[-1]["content"].extend(blocks)
+        else:
+            out_msgs.append({"role": role, "content": list(blocks)})
+
+    for m in wire:
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system":
+            text = _text_of(content)
+            if text:
+                system_parts.append(text)
+            continue
+        if role == "user":
+            blocks: list[dict[str, Any]] = []
+            if isinstance(content, str):
+                if content:
+                    blocks.append({"type": "text", "text": content})
+            elif isinstance(content, list):
+                for p in content:
+                    if not isinstance(p, dict):
+                        continue
+                    ptype = p.get("type")
+                    if ptype == "text" and p.get("text"):
+                        blocks.append({"type": "text", "text": p["text"]})
+                    elif ptype == "image_url":
+                        url = (p.get("image_url") or {}).get("url") or ""
+                        parsed = _parse_data_url(url)
+                        if parsed:
+                            media_type, data = parsed
+                            blocks.append({
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": media_type, "data": data},
+                            })
+                        elif url:
+                            blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+            push("user", blocks)
+            continue
+        if role == "tool":
+            push("user", [{
+                "type": "tool_result",
+                "tool_use_id": m.get("tool_call_id") or "",
+                "content": _text_of(content),
+            }])
+            continue
+        if role == "assistant":
+            blocks = []
+            text = _text_of(content)
+            if text:
+                blocks.append({"type": "text", "text": text})
+            for idx, tc in enumerate(m.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments")
+                try:
+                    parsed_input = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else {}
+                except ValueError:
+                    parsed_input = {}
+                if not isinstance(parsed_input, dict):
+                    parsed_input = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": tc.get("id") or f"toolu_{idx}",
+                    "name": fn.get("name") or "",
+                    "input": parsed_input,
+                })
+            push("assistant", blocks)
+
+    if use_cache and out_msgs:
+        for idx in range(len(out_msgs) - 1, -1, -1):
+            blocks = out_msgs[idx].get("content")
+            if isinstance(blocks, list) and blocks and isinstance(blocks[-1], dict):
+                blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral"}}
+                break
+
+    limit = int(max_tokens or model.get("max_output_tokens") or ANTHROPIC_DEFAULT_MAX_TOKENS)
+    body: dict[str, Any] = {
+        "model": model["model"],
+        "messages": out_msgs,
+        "max_tokens": limit,
+        "stream": True,
+    }
+    if system_parts:
+        sys_text = "\n\n".join(system_parts)
+        if use_cache:
+            body["system"] = [{"type": "text", "text": sys_text, "cache_control": {"type": "ephemeral"}}]
+        else:
+            body["system"] = sys_text
+
+    if tools and tool_choice != "none":
+        anth_tools: list[dict[str, Any]] = []
+        for t in tools:
+            if not isinstance(t, dict):
+                continue
+            fn = t.get("function") if t.get("type") == "function" else None
+            if isinstance(fn, dict):
+                item: dict[str, Any] = {
+                    "name": fn.get("name") or "",
+                    "description": fn.get("description") or "",
+                    "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                }
+                anth_tools.append(item)
+        if anth_tools:
+            if use_cache:
+                anth_tools[-1] = {**anth_tools[-1], "cache_control": {"type": "ephemeral"}}
+            body["tools"] = anth_tools
+            if tool_choice == "required":
+                body["tool_choice"] = {"type": "any"}
+            elif tool_choice == "auto":
+                body["tool_choice"] = {"type": "auto"}
+
+    param = (model.get("effort_param") or "").strip()
+    extra = effort_body(model)
+    if extra:
+        if param == "reasoning_budget":
+            budget = int(extra[param])
+            if budget > 0:
+                body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                if body["max_tokens"] <= budget:
+                    body["max_tokens"] = budget + 4096
+            else:
+                body["thinking"] = {"type": "disabled"}
+        elif param == "enable_thinking":
+            if extra[param]:
+                budget = min(4096, max(1024, body["max_tokens"] // 2))
+                body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                if body["max_tokens"] <= budget:
+                    body["max_tokens"] = budget + 4096
+            else:
+                body["thinking"] = {"type": "disabled"}
+
+    headers = {
+        "Content-Type": "application/json",
+        "anthropic-version": ANTHROPIC_VERSION,
+        "User-Agent": f"mrouteagent/{__version__}",
+        SESSION_HEADER: session_id or f"mrouteagent-{uuid.uuid4().hex}",
+    }
+    key = resolve_api_key(model)
+    if key:
+        headers["x-api-key"] = key
+    return body, headers
+
+
+def _normalize_responses_usage(u: dict | None) -> dict[str, Any] | None:
+    if not isinstance(u, dict) or not u:
+        return None
+    prompt_tokens = int(u.get("input_tokens") or 0)
+    completion_tokens = int(u.get("output_tokens") or 0)
+    cached = int((u.get("input_tokens_details") or {}).get("cached_tokens") or 0)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": int(u.get("total_tokens") or (prompt_tokens + completion_tokens)),
+        "prompt_tokens_details": {"cached_tokens": cached},
+    }
+
+
+def _normalize_anthropic_usage(
+    input_tokens: int,
+    output_tokens: int,
+    cache_creation: int,
+    cache_read: int,
+) -> dict[str, Any] | None:
+    total_in = input_tokens + cache_creation + cache_read
+    if not (total_in or output_tokens):
+        return None
+    out: dict[str, Any] = {
+        "prompt_tokens": total_in,
+        "completion_tokens": output_tokens,
+        "total_tokens": total_in + output_tokens,
+        "prompt_tokens_details": {"cached_tokens": cache_read},
+    }
+    if cache_creation:
+        out["cache_creation_input_tokens"] = cache_creation
+    return out
+
+
+async def chat(
+    model: dict,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    *,
+    idle_timeout: float = 10.0,
+    first_token_timeout: float | None = None,
+    tool_choice: str | None = None,
+    max_tokens: int | None = None,
+    client: httpx.AsyncClient | None = None,
+    on_delta: Callable[[str, str], None] | None = None,
+    session_id: str | None = None,
+    images: Any = None,
+) -> dict[str, Any]:
+    """Run one streaming LLM call over Chat Completions, Responses, or Anthropic Messages.
+
+    `session_id` names the conversation the call belongs to. It goes out as a
+    request header so a provider can route the calls of one conversation to the
+    same place and reuse its prompt cache; OpenCode Go refuses a request
+    without it (MissingSessionID). A call that belongs to no conversation
+    (the panel's model test) gets an id of its own.
+
+    `images` is the turn's `attachments.TurnImages`: how the images the
+    history carries are sent to this model (see `wire_messages`).
+
+    Returns {"message": assistant message, "usage": {...} | None, "finish_reason": str | None}.
+    """
+    protocol = resolve_api_protocol(model)
+    wire = wire_messages(messages, model, images)
+    if protocol == "responses":
+        body, headers = _build_responses_request(
+            model, wire, tools, tool_choice=tool_choice, max_tokens=max_tokens, session_id=session_id,
+        )
+    elif protocol == "anthropic":
+        body, headers = _build_anthropic_request(
+            model, wire, tools, tool_choice=tool_choice, max_tokens=max_tokens, session_id=session_id,
+        )
+    else:
+        body, headers = _build_chat_completions_request(
+            model, wire, tools, tool_choice=tool_choice, max_tokens=max_tokens, session_id=session_id,
+        )
+
+    url = build_endpoint_url(model["base_url"], protocol)
     # Two different waits: a model may think for a long time before its first
     # token (large prompts, reasoning models, cold local models), but once it
     # is producing output a long silence means the stream is dead. Total
@@ -430,11 +820,28 @@ async def chat(
     content: list[str] = []
     reasoning: list[str] = []
     calls: dict[int, dict] = {}
+    item_id_to_index: dict[str, int] = {}
+    anthropic_initial_inputs: dict[int, Any] = {}
+    anth_in = anth_out = anth_cache_create = anth_cache_read = 0
     usage = None
     finish_reason = None
     response_id = ""  # the completion's id: a gateway such as Magpie logs it (ADR 0105)
     started = time.monotonic()
     first_token: float | None = None  # when the model started producing output
+    current_event = ""
+
+    def ensure_resp_slot(out_idx: int | None, item_id: str | None = None) -> dict:
+        idx = out_idx
+        if idx is None and item_id and item_id in item_id_to_index:
+            idx = item_id_to_index[item_id]
+        if idx is None:
+            idx = len(calls)
+        if item_id:
+            item_id_to_index[item_id] = idx
+        return calls.setdefault(
+            idx,
+            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+        )
 
     own_client = client is None
     if own_client:
@@ -460,6 +867,9 @@ async def chat(
                     if first_token is None:
                         raise LLMError(f"no first token within {first_timeout:g}s", timeout=True) from None
                     raise LLMError(f"stream went silent for {idle_timeout:g}s", timeout=True) from None
+                if line.startswith("event:"):
+                    current_event = line[6:].strip()
+                    continue
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
@@ -469,6 +879,192 @@ async def chat(
                     chunk = json.loads(data)
                 except ValueError:
                     continue
+                if not isinstance(chunk, dict):
+                    continue
+
+                if protocol == "responses":
+                    ev = chunk.get("type") or current_event
+                    if ev in ("error", "response.failed"):
+                        err = chunk.get("error") or (chunk.get("response") or {}).get("error") or chunk
+                        raise LLMError(f"error in stream: {json.dumps(err, ensure_ascii=False)[:500]}")
+                    if ev in ("response.created", "response.in_progress"):
+                        rid = (chunk.get("response") or {}).get("id")
+                        if not response_id and isinstance(rid, str):
+                            response_id = rid
+                    elif ev == "response.output_text.delta":
+                        delta_text = chunk.get("delta") or ""
+                        if delta_text:
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            content.append(delta_text)
+                            if on_delta:
+                                on_delta("content", delta_text)
+                    elif ev in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+                                "response.reasoning.delta"):
+                        delta_r = chunk.get("delta") or ""
+                        if delta_r:
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            reasoning.append(delta_r)
+                            if on_delta:
+                                on_delta("reasoning", delta_r)
+                    elif ev == "response.output_item.added":
+                        item = chunk.get("item") or {}
+                        if item.get("type") == "function_call":
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            slot = ensure_resp_slot(chunk.get("output_index"), item.get("id"))
+                            call_id = item.get("call_id") or item.get("id") or ""
+                            if call_id:
+                                slot["id"] = call_id
+                            if item.get("name"):
+                                slot["function"]["name"] = item["name"]
+                            if item.get("arguments"):
+                                slot["function"]["arguments"] = item["arguments"]
+                    elif ev == "response.function_call_arguments.delta":
+                        delta_a = chunk.get("delta") or ""
+                        if delta_a:
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            slot = ensure_resp_slot(chunk.get("output_index"), chunk.get("item_id"))
+                            slot["function"]["arguments"] += delta_a
+                    elif ev == "response.function_call_arguments.done":
+                        slot = ensure_resp_slot(chunk.get("output_index"), chunk.get("item_id"))
+                        if chunk.get("name") and not slot["function"]["name"]:
+                            slot["function"]["name"] = chunk["name"]
+                        if chunk.get("arguments") and not slot["function"]["arguments"]:
+                            slot["function"]["arguments"] = chunk["arguments"]
+                    elif ev == "response.output_item.done":
+                        item = chunk.get("item") or {}
+                        itype = item.get("type")
+                        if itype == "function_call":
+                            slot = ensure_resp_slot(chunk.get("output_index"), item.get("id"))
+                            call_id = item.get("call_id") or item.get("id") or ""
+                            if call_id and not slot["id"]:
+                                slot["id"] = call_id
+                            if item.get("name") and not slot["function"]["name"]:
+                                slot["function"]["name"] = item["name"]
+                            if item.get("arguments") and not slot["function"]["arguments"]:
+                                slot["function"]["arguments"] = item["arguments"]
+                        elif itype == "message" and not content:
+                            for blk in item.get("content") or []:
+                                if isinstance(blk, dict) and blk.get("type") in ("output_text", "text") and blk.get("text"):
+                                    if first_token is None:
+                                        first_token = time.monotonic()
+                                    content.append(blk["text"])
+                                    if on_delta:
+                                        on_delta("content", blk["text"])
+                    elif ev in ("response.completed", "response.incomplete"):
+                        resp_obj = chunk.get("response") or {}
+                        if not response_id and isinstance(resp_obj.get("id"), str):
+                            response_id = resp_obj["id"]
+                        usage = _normalize_responses_usage(resp_obj.get("usage")) or usage
+                        for oi, item in enumerate(resp_obj.get("output") or []):
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("type") == "function_call" and not calls:
+                                slot = ensure_resp_slot(oi, item.get("id"))
+                                slot["id"] = item.get("call_id") or item.get("id") or ""
+                                slot["function"]["name"] = item.get("name") or ""
+                                slot["function"]["arguments"] = item.get("arguments") or "{}"
+                            elif item.get("type") == "message" and not content:
+                                for blk in item.get("content") or []:
+                                    if isinstance(blk, dict) and blk.get("type") in ("output_text", "text") and blk.get("text"):
+                                        content.append(blk["text"])
+                        if ev == "response.incomplete":
+                            reason = (resp_obj.get("incomplete_details") or {}).get("reason") or "length"
+                            finish_reason = "length" if reason == "max_output_tokens" else reason
+                        else:
+                            finish_reason = "tool_calls" if any(c["function"]["name"] for c in calls.values()) else "stop"
+                    continue
+
+                if protocol == "anthropic":
+                    ev = chunk.get("type") or current_event
+                    if ev == "error" or chunk.get("error"):
+                        err = chunk.get("error") or chunk
+                        raise LLMError(f"error in stream: {json.dumps(err, ensure_ascii=False)[:500]}")
+                    if ev == "message_start":
+                        msg_obj = chunk.get("message") or {}
+                        if not response_id and isinstance(msg_obj.get("id"), str):
+                            response_id = msg_obj["id"]
+                        u = msg_obj.get("usage") or {}
+                        anth_in = int(u.get("input_tokens") or anth_in)
+                        anth_cache_create = int(u.get("cache_creation_input_tokens") or anth_cache_create)
+                        anth_cache_read = int(u.get("cache_read_input_tokens") or anth_cache_read)
+                        anth_out = int(u.get("output_tokens") or anth_out)
+                    elif ev == "content_block_start":
+                        idx = int(chunk.get("index", len(calls)))
+                        blk = chunk.get("content_block") or {}
+                        btype = blk.get("type")
+                        if btype == "tool_use":
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            calls[idx] = {
+                                "id": blk.get("id") or "",
+                                "type": "function",
+                                "function": {"name": blk.get("name") or "", "arguments": ""},
+                            }
+                            if isinstance(blk.get("input"), dict) and blk["input"]:
+                                anthropic_initial_inputs[idx] = blk["input"]
+                        elif btype == "text" and blk.get("text"):
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            content.append(blk["text"])
+                            if on_delta:
+                                on_delta("content", blk["text"])
+                        elif btype == "thinking" and blk.get("thinking"):
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            reasoning.append(blk["thinking"])
+                            if on_delta:
+                                on_delta("reasoning", blk["thinking"])
+                    elif ev == "content_block_delta":
+                        idx = int(chunk.get("index", 0))
+                        delta = chunk.get("delta") or {}
+                        dtype = delta.get("type")
+                        if dtype == "text_delta" and delta.get("text"):
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            content.append(delta["text"])
+                            if on_delta:
+                                on_delta("content", delta["text"])
+                        elif dtype == "thinking_delta" and delta.get("thinking"):
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            reasoning.append(delta["thinking"])
+                            if on_delta:
+                                on_delta("reasoning", delta["thinking"])
+                        elif dtype == "input_json_delta" and delta.get("partial_json") is not None:
+                            if first_token is None:
+                                first_token = time.monotonic()
+                            slot = calls.setdefault(
+                                idx,
+                                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            slot["function"]["arguments"] += delta["partial_json"]
+                    elif ev == "content_block_stop":
+                        idx = int(chunk.get("index", -1))
+                        if idx in calls and not calls[idx]["function"]["arguments"]:
+                            init_in = anthropic_initial_inputs.get(idx)
+                            calls[idx]["function"]["arguments"] = (
+                                json.dumps(init_in, ensure_ascii=False) if init_in is not None else "{}"
+                            )
+                    elif ev == "message_delta":
+                        delta = chunk.get("delta") or {}
+                        sr = delta.get("stop_reason")
+                        if sr:
+                            finish_reason = {"end_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length"}.get(sr, sr)
+                        u = chunk.get("usage") or {}
+                        if u.get("output_tokens") is not None:
+                            anth_out = int(u["output_tokens"])
+                        if u.get("input_tokens") is not None:
+                            anth_in = int(u["input_tokens"])
+                        if u.get("cache_creation_input_tokens") is not None:
+                            anth_cache_create = int(u["cache_creation_input_tokens"])
+                        if u.get("cache_read_input_tokens") is not None:
+                            anth_cache_read = int(u["cache_read_input_tokens"])
+                    continue
+
                 if chunk.get("error"):
                     raise LLMError(f"error in stream: {json.dumps(chunk['error'], ensure_ascii=False)[:500]}")
                 if chunk.get("usage"):
@@ -509,6 +1105,9 @@ async def chat(
     finally:
         if own_client:
             await client.aclose()
+
+    if protocol == "anthropic":
+        usage = _normalize_anthropic_usage(anth_in, anth_out, anth_cache_create, anth_cache_read) or usage
 
     tool_calls = [calls[i] for i in sorted(calls) if calls[i]["function"]["name"]]
     for n, tc in enumerate(tool_calls):

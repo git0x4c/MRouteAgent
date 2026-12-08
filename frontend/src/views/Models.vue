@@ -159,10 +159,16 @@ const sortedModels = computed(() => {
   })
 })
 
+function protocolShortLabel(proto) {
+  if (proto === 'responses') return t('models.apiProtocolShortResponses')
+  if (proto === 'anthropic') return t('models.apiProtocolShortAnthropic')
+  return t('models.apiProtocolShortChat')
+}
+
 function editProvider(p) {
   providerForm.value = p
-    ? { ...p }
-    : { id: null, name: '', base_url: '', api_key: '', api_key_env: '', enabled: true }
+    ? { api_protocol: 'chat_completions', ...p }
+    : { id: null, name: '', base_url: '', api_key: '', api_key_env: '', api_protocol: 'chat_completions', enabled: true }
 }
 async function saveProvider() {
   const f = providerForm.value
@@ -229,9 +235,9 @@ const badPrice = (key) => Number.isNaN(priceValue(modelForm.value?.[key]))
 
 function editModel(m) {
   modelForm.value = m
-    ? { cache_strategy: 'auto', first_token_timeout_s: null, idle_timeout_s: null, ...m }
+    ? { api_protocol: '', cache_strategy: 'auto', first_token_timeout_s: null, idle_timeout_s: null, ...m }
     // A new model lands in the least preferred tier, wherever that is now.
-    : { id: null, provider_id: providers.value[0]?.id, model: '', label: '', tier: 99, context_window: 128000, max_output_tokens: null, concurrency: 0, effort_param: '', effort_value: '', vision: false, cache_strategy: 'auto', first_token_timeout_s: null, idle_timeout_s: null, enabled: true, price_input: null, price_output: null, price_cache: null }
+    : { id: null, provider_id: providers.value[0]?.id, model: '', label: '', tier: 99, context_window: 128000, max_output_tokens: null, concurrency: 0, effort_param: '', effort_value: '', vision: false, api_protocol: '', cache_strategy: 'auto', first_token_timeout_s: null, idle_timeout_s: null, enabled: true, price_input: null, price_output: null, price_cache: null }
   // Each dialog opens with a clean list; the list loads only when asked for.
   avail.open = false; avail.items = []; avail.error = ''; avail.filter = ''; avail.loadedFor = 0
   price.touched = !!m && m.price_input != null
@@ -254,6 +260,7 @@ async function saveModel() {
     concurrency: Math.max(0, Number(f.concurrency) || 0),
     effort_param: f.effort_param || '', effort_value: f.effort_param ? (f.effort_value || '') : '',
     vision: !!f.vision, // ticked by hand only: the test button does not probe it (ADR 0053)
+    api_protocol: f.api_protocol || '',
     cache_strategy: f.cache_strategy || 'auto',
     first_token_timeout_s: f.first_token_timeout_s ? Number(f.first_token_timeout_s) : null,
     idle_timeout_s: f.idle_timeout_s ? Number(f.idle_timeout_s) : null,
@@ -331,6 +338,7 @@ async function test(m) {
         <thead>
           <tr>
             <th>{{ t('common.name') }}</th>
+            <th>{{ t('models.apiProtocol') }}</th>
             <th>{{ t('models.baseUrl') }}</th>
             <th>{{ t('models.apiKey') }}</th>
             <th>{{ t('models.state') }}</th>
@@ -340,6 +348,7 @@ async function test(m) {
         <tbody>
           <tr v-for="p in providers" :key="p.id">
             <td>{{ p.name }}</td>
+            <td><span class="badge">{{ protocolShortLabel(p.api_protocol) }}</span></td>
             <td class="mono">{{ p.base_url }}</td>
             <td class="mono">{{ p.api_key || (p.api_key_env ? '$' + p.api_key_env : '—') }}</td>
             <td><span class="badge" :class="p.enabled ? 'available' : 'disabled'">{{ p.enabled ? t('common.enabled') : t('common.disabled') }}</span></td>
@@ -417,6 +426,15 @@ async function test(m) {
     <form class="modal" @submit.prevent="saveProvider">
       <h2>{{ providerForm.id ? t('common.edit') : t('models.addProvider') }}</h2>
       <label class="field"><span>{{ t('common.name') }}</span><input v-model="providerForm.name" required /></label>
+      <label class="field">
+        <span>{{ t('models.apiProtocol') }}</span>
+        <select v-model="providerForm.api_protocol">
+          <option value="chat_completions">{{ t('models.apiProtocolChat') }}</option>
+          <option value="responses">{{ t('models.apiProtocolResponses') }}</option>
+          <option value="anthropic">{{ t('models.apiProtocolAnthropic') }}</option>
+        </select>
+        <p class="hint">{{ t('models.apiProtocolProviderHint') }}</p>
+      </label>
       <label class="field"><span>{{ t('models.baseUrl') }}</span><input v-model="providerForm.base_url" required placeholder="https://api.example.com/v1" /></label>
       <label class="field">
         <span>{{ t('models.apiKey') }}</span>
@@ -511,16 +529,28 @@ async function test(m) {
           </select>
         </label>
       </div>
-      <label class="field">
-        <span>{{ t('models.cacheStrategy') }}</span>
-        <select v-model="modelForm.cache_strategy">
-          <option value="auto">{{ t('models.cacheStrategyAuto') }}</option>
-          <option value="openai_key">{{ t('models.cacheStrategyOpenaiKey') }}</option>
-          <option value="anthropic">{{ t('models.cacheStrategyAnthropic') }}</option>
-          <option value="off">{{ t('models.cacheStrategyOff') }}</option>
-        </select>
-        <p class="hint">{{ t('models.cacheStrategyHint') }}</p>
-      </label>
+      <div class="grid2">
+        <label class="field">
+          <span>{{ t('models.apiProtocol') }} <span class="muted small">({{ t('models.optional') }})</span></span>
+          <select v-model="modelForm.api_protocol">
+            <option value="">{{ t('models.apiProtocolInherit') }}</option>
+            <option value="chat_completions">{{ t('models.apiProtocolChat') }}</option>
+            <option value="responses">{{ t('models.apiProtocolResponses') }}</option>
+            <option value="anthropic">{{ t('models.apiProtocolAnthropic') }}</option>
+          </select>
+          <p class="hint">{{ t('models.apiProtocolModelHint') }}</p>
+        </label>
+        <label class="field">
+          <span>{{ t('models.cacheStrategy') }}</span>
+          <select v-model="modelForm.cache_strategy">
+            <option value="auto">{{ t('models.cacheStrategyAuto') }}</option>
+            <option value="openai_key">{{ t('models.cacheStrategyOpenaiKey') }}</option>
+            <option value="anthropic">{{ t('models.cacheStrategyAnthropic') }}</option>
+            <option value="off">{{ t('models.cacheStrategyOff') }}</option>
+          </select>
+          <p class="hint">{{ t('models.cacheStrategyHint') }}</p>
+        </label>
+      </div>
       <div class="grid2">
         <label class="field">
           <span>{{ t('models.firstTokenTimeout') }} <span class="muted small">({{ t('models.optional') }})</span></span>

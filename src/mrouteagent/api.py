@@ -116,6 +116,7 @@ class ProviderIn(BaseModel):
     base_url: str
     api_key: str | None = None
     api_key_env: str = ""
+    api_protocol: str = "chat_completions"  # wire protocol: chat_completions | responses | anthropic
     enabled: bool = True
 
 
@@ -130,6 +131,7 @@ class ModelIn(BaseModel):
     effort_param: str = ""  # thinking-strength request field; empty means not sent
     effort_value: str = ""
     vision: bool = False  # takes images, ticked by hand (ADR 0053)
+    api_protocol: str = ""  # optional override: '' (inherit provider) | chat_completions | responses | anthropic
     cache_strategy: str = "auto"  # prompt cache protocol: auto | openai_key | anthropic | off
     first_token_timeout_s: float | None = None  # optional per-model first-token timeout override
     idle_timeout_s: float | None = None  # optional per-model mid-stream idle timeout override
@@ -1348,9 +1350,16 @@ def build_api(state: Any) -> FastAPI:
         return _sse("*", [])
 
     # -- providers -----------------------------------------------------------
+    def _check_provider_protocol(raw: str) -> str:
+        proto = (raw or "chat_completions").strip().lower()
+        if proto not in llm.API_PROTOCOLS:
+            raise HTTPException(400, f"api_protocol must be one of {', '.join(llm.API_PROTOCOLS)}")
+        return proto
+
     def _provider_out(p: dict) -> dict:
         p = dict(p)
         p["api_key"] = mask(p["api_key"])
+        p["api_protocol"] = p.get("api_protocol") or "chat_completions"
         p["enabled"] = bool(p["enabled"])
         return p
 
@@ -1360,10 +1369,12 @@ def build_api(state: Any) -> FastAPI:
 
     @api.post("/providers")
     def create_provider(body: ProviderIn):
+        proto = _check_provider_protocol(body.api_protocol)
         cur = db.execute(
-            "INSERT INTO providers(name, base_url, api_key, api_key_env, enabled) VALUES(?, ?, ?, ?, ?)",
+            "INSERT INTO providers(name, base_url, api_key, api_key_env, api_protocol, enabled) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
             (body.name.strip(), body.base_url.strip(), keep_or_replace(body.api_key, ""),
-             body.api_key_env.strip(), int(body.enabled)),
+             body.api_key_env.strip(), proto, int(body.enabled)),
         )
         return {"id": cur.lastrowid}
 
@@ -1372,10 +1383,12 @@ def build_api(state: Any) -> FastAPI:
         old = db.one("SELECT * FROM providers WHERE id = ?", (pid,))
         if not old:
             raise HTTPException(404, "provider not found")
+        proto = _check_provider_protocol(body.api_protocol)
         db.execute(
-            "UPDATE providers SET name = ?, base_url = ?, api_key = ?, api_key_env = ?, enabled = ? WHERE id = ?",
+            "UPDATE providers SET name = ?, base_url = ?, api_key = ?, api_key_env = ?, "
+            "api_protocol = ?, enabled = ? WHERE id = ?",
             (body.name.strip(), body.base_url.strip(), keep_or_replace(body.api_key, old["api_key"]),
-             body.api_key_env.strip(), int(body.enabled), pid),
+             body.api_key_env.strip(), proto, int(body.enabled), pid),
         )
         # A renamed provider renames its models' usage labels: their prices
         # follow from today (ADR 0105).
@@ -1404,10 +1417,18 @@ def build_api(state: Any) -> FastAPI:
         key = llm.resolve_api_key(p)
         if key:
             headers["Authorization"] = f"Bearer {key}"
+            if (p.get("api_protocol") or "") == "anthropic":
+                headers["x-api-key"] = key
+                headers["anthropic-version"] = llm.ANTHROPIC_VERSION
         base = p["base_url"].rstrip("/")
         url = base + "/models"
         try:
             resp = await llm.get_through_outlets(url, headers)
+            if resp.status_code == 404 and not urlsplit(base).path.rstrip("/"):
+                alt_url = base + "/v1/models"
+                alt_resp = await llm.get_through_outlets(alt_url, headers)
+                if alt_resp.status_code == 200:
+                    url, resp = alt_url, alt_resp
         except httpx.HTTPError as e:
             raise HTTPException(502, f"network error: {type(e).__name__}: {e} (GET {url})")
         if resp.status_code != 200:
@@ -1544,6 +1565,8 @@ def build_api(state: Any) -> FastAPI:
             "max_output_tokens": m["max_output_tokens"], "concurrency": m["concurrency"],
             "effort_param": m["effort_param"], "effort_value": m["effort_value"],
             "vision": bool(m.get("vision")),
+            "api_protocol": m.get("api_protocol") or "",
+            "provider_api_protocol": m.get("provider_api_protocol") or "chat_completions",
             "cache_strategy": m.get("cache_strategy") or "auto",
             "first_token_timeout_s": m.get("first_token_timeout_s"),
             "idle_timeout_s": m.get("idle_timeout_s"),
@@ -1577,6 +1600,10 @@ def build_api(state: Any) -> FastAPI:
             raise HTTPException(400, f"effort_value must be one of {', '.join(EFFORT_PARAMS[param])}")
         if not param:
             body.effort_param, body.effort_value = "", ""
+        mproto = (body.api_protocol or "").strip().lower()
+        if mproto and mproto not in llm.API_PROTOCOLS:
+            raise HTTPException(400, f"api_protocol must be empty or one of {', '.join(llm.API_PROTOCOLS)}")
+        body.api_protocol = mproto
         strategy = (body.cache_strategy or "auto").strip().lower()
         if strategy not in llm.CACHE_STRATEGIES:
             raise HTTPException(400, f"cache_strategy must be one of {', '.join(llm.CACHE_STRATEGIES)}")
@@ -1603,13 +1630,13 @@ def build_api(state: Any) -> FastAPI:
         _check_model(body)
         cur = db.execute(
             "INSERT INTO models(provider_id, model, label, tier, context_window, max_output_tokens, "
-            "concurrency, effort_param, effort_value, vision, cache_strategy, first_token_timeout_s, "
-            "idle_timeout_s, enabled, price_input, price_output, price_cache) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "concurrency, effort_param, effort_value, vision, api_protocol, cache_strategy, "
+            "first_token_timeout_s, idle_timeout_s, enabled, price_input, price_output, price_cache) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (body.provider_id, body.model.strip(), body.label.strip()[:40], body.tier, body.context_window,
              body.max_output_tokens or None, body.concurrency,
-             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), body.cache_strategy,
-             body.first_token_timeout_s, body.idle_timeout_s,
+             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), body.api_protocol,
+             body.cache_strategy, body.first_token_timeout_s, body.idle_timeout_s,
              int(body.enabled), body.price_input, body.price_output, body.price_cache),
         )
         prices.sync(db, cur.lastrowid)  # the price of today, for the bill (ADR 0105)
@@ -1638,12 +1665,12 @@ def build_api(state: Any) -> FastAPI:
         db.execute(
             "UPDATE models SET provider_id = ?, model = ?, label = ?, tier = ?, context_window = ?, "
             "max_output_tokens = ?, concurrency = ?, effort_param = ?, effort_value = ?, vision = ?, "
-            "cache_strategy = ?, first_token_timeout_s = ?, idle_timeout_s = ?, enabled = ?, "
+            "api_protocol = ?, cache_strategy = ?, first_token_timeout_s = ?, idle_timeout_s = ?, enabled = ?, "
             "price_input = ?, price_output = ?, price_cache = ? WHERE id = ?",
             (body.provider_id, body.model.strip(), body.label.strip()[:40], body.tier, body.context_window,
              body.max_output_tokens or None, body.concurrency,
-             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), body.cache_strategy,
-             body.first_token_timeout_s, body.idle_timeout_s, int(body.enabled),
+             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), body.api_protocol,
+             body.cache_strategy, body.first_token_timeout_s, body.idle_timeout_s, int(body.enabled),
              body.price_input, body.price_output, body.price_cache, mid),
         )
         prices.sync(db, mid)  # a changed price (or name) counts from today (ADR 0105)
@@ -1675,11 +1702,12 @@ def build_api(state: Any) -> FastAPI:
             },
         }
         started = time.monotonic()
+        first_to, idle_to = llm.model_timeouts(model, db.all_settings())
         try:
             resp = await llm.chat(
                 model, [{"role": "user", "content": "Call the ping tool with text \"ok\"."}], [ping],
-                idle_timeout=float(db.get_setting("idle_timeout_s")),
-                first_token_timeout=float(db.get_setting("first_token_timeout_s")),
+                idle_timeout=idle_to,
+                first_token_timeout=first_to,
             )
         except llm.LLMError as e:
             return {"ok": False, "error": str(e), "latency_ms": int((time.monotonic() - started) * 1000)}

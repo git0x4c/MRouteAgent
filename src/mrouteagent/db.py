@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS providers (
   base_url TEXT NOT NULL,
   api_key TEXT NOT NULL DEFAULT '',
   api_key_env TEXT NOT NULL DEFAULT '',
+  api_protocol TEXT NOT NULL DEFAULT 'chat_completions',
   enabled INTEGER NOT NULL DEFAULT 1
 );
 -- Generation services (ADR 0091): one row per card, keyed by kind. The key is
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS models (
   effort_param TEXT NOT NULL DEFAULT '',
   effort_value TEXT NOT NULL DEFAULT '',
   vision INTEGER NOT NULL DEFAULT 0,
+  api_protocol TEXT NOT NULL DEFAULT '',
   cache_strategy TEXT NOT NULL DEFAULT 'auto',
   first_token_timeout_s REAL,
   idle_timeout_s REAL,
@@ -511,6 +513,12 @@ class Database:
         # Prompt cache protocol strategy per model: auto | openai_key | anthropic | off.
         if model_cols and "cache_strategy" not in model_cols:
             self._conn.execute("ALTER TABLE models ADD COLUMN cache_strategy TEXT NOT NULL DEFAULT 'auto'")
+        # Wire protocol per provider (chat_completions | responses | anthropic) and optional per-model override.
+        provider_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(providers)").fetchall()}
+        if provider_cols and "api_protocol" not in provider_cols:
+            self._conn.execute("ALTER TABLE providers ADD COLUMN api_protocol TEXT NOT NULL DEFAULT 'chat_completions'")
+        if model_cols and "api_protocol" not in model_cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN api_protocol TEXT NOT NULL DEFAULT ''")
         # Per-model timeout overrides (NULL = inherit global first_token_timeout_s / idle_timeout_s).
         if model_cols and "first_token_timeout_s" not in model_cols:
             self._conn.execute("ALTER TABLE models ADD COLUMN first_token_timeout_s REAL")
@@ -846,7 +854,7 @@ class Database:
         order = "DESC" if saved == "high" else "ASC"
         return self.all(
             "SELECT m.*, p.name AS provider_name, p.base_url, p.api_key, p.api_key_env, "
-            "p.enabled AS provider_enabled "
+            "p.api_protocol AS provider_api_protocol, p.enabled AS provider_enabled "
             f"FROM models m JOIN providers p ON p.id = m.provider_id ORDER BY m.tier {order}, m.id"
         )
 
