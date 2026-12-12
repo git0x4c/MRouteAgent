@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import OrderedDict
 
 from .channel import Channel, Incoming, SendFailed
+from .common import KeyedLocks
 from .mrouteagent import MRouteAgentClient, MRouteAgentError
 from .render import EMPTY_TEXT, HELP_TEXT, QUEUED_TEXT, UNSUPPORTED_TEXT, compose_text, status_text
 
@@ -37,17 +37,11 @@ class Inbound:
     def __init__(self, mrouteagent: MRouteAgentClient, channel: Channel):
         self._mrouteagent = mrouteagent
         self._channel = channel
-        self._locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+        self._locks = KeyedLocks(LOCK_CACHE_MAX)
 
     def _lock(self, conversation: str) -> asyncio.Lock:
         """这段对话的顺序锁。被淘汰的锁若仍有人持有，只会让极少数并发消息失去先后保证。"""
-        lock = self._locks.get(conversation)
-        if lock is None:
-            lock = self._locks[conversation] = asyncio.Lock()
-        self._locks.move_to_end(conversation)
-        while len(self._locks) > LOCK_CACHE_MAX:
-            self._locks.popitem(last=False)
-        return lock
+        return self._locks.get(conversation)
 
     async def handle(self, msg: Incoming) -> None:
         """处理一条消息；所有错误都在这里转成回复或日志，不往外抛。"""
@@ -94,7 +88,7 @@ class Inbound:
             return  # 平台重推的同一条：第一次已经处理过
         self._channel.received(msg.extra)
         if result.get("waiting"):
-            await self._reply(msg, QUEUED_TEXT)
+            await self._reply(msg, QUEUED_TEXT, interim=True)
 
     async def _command(self, msg: Incoming, name: str, arg: str) -> None:
         """五个指令；结果直接回一句话，压缩的结果等事件流里的 turn_finished 再回。"""
@@ -116,15 +110,16 @@ class Inbound:
                 self._channel.received(msg.extra)
                 if not result.get("waiting"):
                     return
-                text = "⏳ 压缩已排队，当前这一轮结束后开始"
+                await self._reply(msg, "⏳ 压缩已排队，当前这一轮结束后开始", interim=True)
+                return
         except MRouteAgentError as e:
             log.warning("指令 /%s 失败：%s", name, e)
             text = e.user_text()
         await self._reply(msg, text)
 
-    async def _reply(self, msg: Incoming, markdown: str) -> None:
+    async def _reply(self, msg: Incoming, markdown: str, *, interim: bool = False) -> None:
         """直接回一句话；发不出去只记日志。"""
         try:
-            await self._channel.send(msg.extra, markdown)
+            await self._channel.send(msg.extra, markdown, interim=interim)
         except SendFailed as e:
             log.warning("回复失败（%s）：%s", msg.conversation, e)

@@ -69,6 +69,7 @@ class FakeChannel(Channel):
 
     def __init__(self):
         self.sent: list[dict] = []
+        self.sent_flags: list[tuple[bool, bool]] = []
         self.marks: list[tuple] = []
         self.fail = False
         self.send_delay = 0.0
@@ -79,12 +80,14 @@ class FakeChannel(Channel):
     def owns(self, extra: dict) -> bool:
         return extra.get("via") == "test"
 
-    async def send(self, extra: dict, markdown: str, *, mention: bool = False, retry: bool = True) -> None:
+    async def send(self, extra: dict, markdown: str, *, mention: bool = False, retry: bool = True,
+                   proactive: bool = False, interim: bool = False) -> None:
         if self.send_delay:
             await asyncio.sleep(self.send_delay)
         if self.fail:
             raise SendFailed("boom")
         self.sent.append({"to": extra.get("to"), "text": markdown, "mention": mention, "retry": retry})
+        self.sent_flags.append((proactive, interim))
 
     def received(self, extra: dict) -> None:
         self.marks.append(("received", extra.get("to")))

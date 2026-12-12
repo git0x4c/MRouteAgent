@@ -167,13 +167,13 @@ Outside programs such as the DingTalk bot can hand the conversations on their si
 - Each conversation maps to a session working under `<data dir>/integrations`, which is fixed (`<source>/<conversation>` for a group, `<source>/<sender id>/<conversation>` for a direct chat); nothing of a project is loaded there (no project MCP, project skills or project instruction file). These sessions stay out of the chat list and show read-only on the **Integrations** page; their model and switches all come from the integration settings (the new-chat dialog's switches, without images and the three project ones), from the next turn on. The page's **Prompt preview** shows what a turn is given under the settings of right now (ADR 0058).
 - mrouteagent does not guard the integration's security boundary: the model's tools stay unrestricted. Admitting only the right groups and people, and running mrouteagent where it sees only what it needs, is up to the integration.
 
-For DingTalk, `messenger/` in this repository (`mrouteagent-messenger`, ADR 0070) talks to DingTalk directly over Stream with a bot of its own; its README covers creating the bot, the config file and troubleshooting. If another program also reaches the same mrouteagent, give each its own source, and never connect one bot from two programs.
+For chat platforms (DingTalk Stream and WeCom AI Bot WebSocket), `messenger/` in this repository (`mrouteagent-messenger`, ADR 0070 / ADR 0117) connects directly over outbound long connections without exposing an inbound port; its README covers bot setup, config and troubleshooting. If another program also reaches the same mrouteagent, give each its own source, and never connect one bot from two programs.
 
 ```bash
-pip install -e ./messenger         # its own package
-mrouteagent-messenger init             # writes <data dir>/messenger/config.toml
-mrouteagent-messenger check            # config, the mrouteagent token, the DingTalk credentials
-mrouteagent-messenger                  # runs in the foreground
+pip install -e ./messenger              # its own package
+mrouteagent-messenger init              # writes <data dir>/messenger/config.toml (use --channel wecom for WeCom)
+mrouteagent-messenger check             # config, the mrouteagent token, and channel credentials
+mrouteagent-messenger                   # runs in the foreground
 ```
 
 `scripts/dingtalk_delegate.py` is a standalone extension script for a different job: with an already logged-in `dws` command line, it turns messages left unanswered for a while into sentinel instructions and posts them to `/api/assistants/webhook`. It needs only the Python standard library; setup and usage are in `scripts/dingtalk_delegate.md`. It watches the signed-in account's own messages rather than a bot's Stream, so it does not compete with messenger for a bot connection.

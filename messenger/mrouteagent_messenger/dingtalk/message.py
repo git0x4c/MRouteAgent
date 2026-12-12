@@ -10,10 +10,9 @@ import json
 from dataclasses import dataclass
 
 from ..channel import Incoming
+from ..common import QUOTED_TEXT_LIMIT, VIA
 
-VIA = "mrouteagent-messenger"          # 附加字段里本程序的标记
 WEBHOOK_DEFAULT_TTL_MS = 90 * 60 * 1000  # 钉钉没给 sessionWebhook 过期时间时按 90 分钟算
-QUOTED_TEXT_LIMIT = 8000           # 被引用那条只是上下文，太长截断
 
 
 @dataclass(frozen=True)

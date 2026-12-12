@@ -44,6 +44,7 @@ async def test_queued_and_duplicate():
     nl.results["send"] = {"task_id": "rcpt_2", "duplicate": False, "waiting": True}
     await inbound.handle(msg())
     assert [s["text"] for s in ch.sent] == [QUEUED_TEXT] and ch.marks == [("received", "group-cid1")]
+    assert ch.sent_flags == [(False, True)]
     nl.results["send"] = {"task_id": "rcpt_2", "duplicate": True, "waiting": True}
     await inbound.handle(msg())
     assert len(ch.sent) == 1 and len(ch.marks) == 1

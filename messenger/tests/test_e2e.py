@@ -164,3 +164,103 @@ async def test_messages_commands_and_replies_round_trip(mrouteagent_server, tmp_
         await channel.drain()
         await channel.close()
         await client.close()
+
+
+async def test_wecom_messages_commands_and_replies_round_trip(mrouteagent_server, tmp_path):
+    import websockets
+
+    from mrouteagent_messenger.config import WeComConfig
+    from mrouteagent_messenger.wecom.channel import WeComChannel
+    from mrouteagent_messenger.wecom.ws import (
+        CMD_MSG_CALLBACK, CMD_RESPOND, CMD_SEND, CMD_SUBSCRIBE, WeComWsClient,
+    )
+
+    url, token, state = mrouteagent_server
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        ws_port = s.getsockname()[1]
+
+    server_frames: list[dict] = []
+    server_ws: list = []
+
+    async def ws_handler(websocket):
+        server_ws.append(websocket)
+        async for raw in websocket:
+            frame = json.loads(raw)
+            server_frames.append(frame)
+            cmd = frame.get("cmd")
+            req_id = frame["headers"]["req_id"]
+            if cmd in (CMD_SUBSCRIBE, CMD_RESPOND, CMD_SEND):
+                await websocket.send(json.dumps({"headers": {"req_id": req_id}, "errcode": 0, "errmsg": "ok"}))
+
+    async with websockets.serve(ws_handler, "127.0.0.1", ws_port):
+        cfg = WeComConfig(
+            source="wecom-test", source_name="企业微信", bot_id="bot_e2e", secret="sec_e2e",
+            ws_url=f"ws://127.0.0.1:{ws_port}", block_users=frozenset(), block_groups=frozenset(),
+        )
+        ws_client = WeComWsClient(cfg.bot_id, cfg.secret, ws_url=cfg.ws_url, label=cfg.source,
+                                  heartbeat_interval=60.0, reconnect_delays=(0.05,))
+        channel = WeComChannel(cfg, ws=ws_client, retry_delays=(0,))
+        client = MRouteAgentClient(url, token, cfg.source)
+        inbound = Inbound(client, channel)
+        pump = EventPump(client, channel, LastEventStore(tmp_path / "messenger" / "last_event_id.wecom-test"),
+                         DailyProgressStore(tmp_path / "messenger" / "progress_sent.wecom-test.json"))
+        pump_task = asyncio.create_task(pump.run())
+        ch_task = asyncio.create_task(channel.run(inbound.handle))
+
+        def finished_streams():
+            return [f["body"]["stream"]["content"] for f in server_frames
+                    if f.get("cmd") == CMD_RESPOND and f["body"]["stream"].get("finish") is True]
+
+        def proactive_texts():
+            return [f["body"]["markdown"]["content"] for f in server_frames if f.get("cmd") == CMD_SEND]
+
+        try:
+            await until(lambda: pump.connected and ws_client.is_connected and bool(server_ws))
+            srv = server_ws[-1]
+
+            await srv.send(json.dumps({
+                "cmd": CMD_MSG_CALLBACK,
+                "headers": {"req_id": "req_g1"},
+                "body": {
+                    "msgid": "wm1", "aibotid": "bot_e2e", "chattype": "group", "chatid": "wrE2E",
+                    "from": {"userid": "u1"}, "msgtype": "text", "text": {"content": "@小助手 你好"},
+                },
+            }))
+            await until(lambda: "hello from mrouteagent" in finished_streams())
+            session = next(s for s in state.db.all("SELECT * FROM sessions") if s["ext_source"] == "wecom-test")
+            assert session["ext_conversation"] == "group-wrE2E"
+            task = state.db.one("SELECT instruction FROM tasks WHERE session_id = ?", (session["id"],))
+            assert task["instruction"] == "[企业微信·群聊-wrE2E] u1：\n你好"
+
+            await srv.send(json.dumps({
+                "cmd": CMD_MSG_CALLBACK,
+                "headers": {"req_id": "req_g2"},
+                "body": {
+                    "msgid": "wm2", "aibotid": "bot_e2e", "chattype": "group", "chatid": "wrE2E",
+                    "from": {"userid": "u1"}, "msgtype": "text", "text": {"content": "@小助手\u2005/status"},
+                },
+            }))
+            await until(lambda: any(t.startswith("**会话**") for t in finished_streams()))
+
+            await srv.send(json.dumps({
+                "cmd": CMD_MSG_CALLBACK,
+                "headers": {"req_id": "req_d1"},
+                "body": {
+                    "msgid": "wm3", "aibotid": "bot_e2e", "chattype": "single",
+                    "from": {"userid": "u2"}, "msgtype": "image", "image": {"url": "https://x"},
+                },
+            }))
+            await until(lambda: any("暂不支持图片和文件" in t for t in finished_streams()))
+
+            state.integrations.record_notice("wecom-test", "group-wrE2E", "值守巡检完成")
+            await until(lambda: "值守巡检完成" in proactive_texts())
+            send_frame = next(f for f in server_frames if f.get("cmd") == CMD_SEND)
+            assert send_frame["body"]["chatid"] == "wrE2E"
+        finally:
+            ch_task.cancel()
+            pump_task.cancel()
+            await asyncio.gather(ch_task, pump_task, return_exceptions=True)
+            await channel.drain()
+            await channel.close()
+            await client.close()

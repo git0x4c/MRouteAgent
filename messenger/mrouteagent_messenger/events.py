@@ -161,7 +161,7 @@ class EventPump:
             text = str(data.get("text") or "")
             if text:
                 try:
-                    await self._channel.send(extra, text, mention=False, retry=False)
+                    await self._channel.send(extra, text, mention=False, retry=False, proactive=True)
                 except SendFailed as e:
                     log.error("值守通知发不出去，放弃（conversation=%s）：%s", conversation, e)
             return
@@ -202,10 +202,14 @@ class EventPump:
         text = finished_text(mode, status, data.get("result"), data.get("error"))
         # 由消息触发的对话回复 @ 提问的人（只在群里，由通道判断）；定时任务推送、压缩的短提示不 @
         mention = by_message and mode == "chat"
+        caps = self._channel.capabilities
+        parts = split_reply(text, limit=caps.max_length, max_parts=caps.max_parts, unit=caps.length_unit)
         delivered = True
-        for i, part in enumerate(split_reply(text)):
+        for i, part in enumerate(parts):
             try:
-                await self._channel.send(extra, part, mention=mention and i == 0)
+                await self._channel.send(
+                    extra, part, mention=mention and i == 0, proactive=(not by_message) or i > 0,
+                )
             except SendFailed as e:
                 log.error("结果发不出去，放弃这一轮（task=%s）：%s", task_id, e)
                 delivered = False
@@ -224,7 +228,7 @@ class EventPump:
             if turn.conversation and not self._daily.claim(turn.conversation):
                 return
             try:
-                await self._channel.send(turn.extra, PROGRESS_TEXT, retry=False)
+                await self._channel.send(turn.extra, PROGRESS_TEXT, retry=False, interim=True)
             except SendFailed as e:
                 if turn.conversation:
                     self._daily.release(turn.conversation)

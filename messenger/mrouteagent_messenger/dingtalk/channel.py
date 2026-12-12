@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Callable, Protocol
 
 from ..channel import Channel, Deliver, SendFailed
+from ..common import DedupCache, KeyedLocks
 from ..config import DingTalkConfig
 from .api import DingTalkApi, DingTalkError
 from .message import VIA, Parsed, parse_message
@@ -83,8 +84,8 @@ class DingTalkChannel(Channel):
         self._stream_factory = stream_factory
         self._retry_delays = retry_delays
         self._clock = clock
-        self._seen: OrderedDict[str, float] = OrderedDict()
-        self._locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+        self._seen = DedupCache(ttl=DEDUP_TTL, max_size=CACHE_MAX, clock=clock)
+        self._locks = KeyedLocks(CACHE_MAX)
         self._marks: OrderedDict[str, _Mark] = OrderedDict()
         self._mark_chains: dict[str, asyncio.Task] = {}
         self._background: set[asyncio.Task] = set()
@@ -133,21 +134,14 @@ class DingTalkChannel(Channel):
 
     def _duplicate(self, msg_id: str) -> bool:
         """最近 10 分钟收过这个 msgId 就算重推。"""
-        now = self._clock()
-        while self._seen and (len(self._seen) > CACHE_MAX or next(iter(self._seen.values())) < now - DEDUP_TTL):
-            self._seen.popitem(last=False)
-        if msg_id in self._seen:
-            return True
-        self._seen[msg_id] = now
-        return False
+        return self._seen.check_and_mark(msg_id)
 
     # -- 发 ---------------------------------------------------------------------------
     def owns(self, extra: dict) -> bool:
-        """只认带本程序标记的附加字段。"""
-        return extra.get("via") == VIA
+        return extra.get("via") == VIA and extra.get("channel", "dingtalk") == "dingtalk"
 
-    async def send(self, extra: dict, markdown: str, *, mention: bool = False, retry: bool = True) -> None:
-        """发一条 Markdown；同一段对话串行。失败按 SEND_RETRY_DELAYS 重试（4xx 不重试），最终失败抛 SendFailed。"""
+    async def send(self, extra: dict, markdown: str, *, mention: bool = False, retry: bool = True,
+                   proactive: bool = False, interim: bool = False) -> None:
         delays = self._retry_delays if retry else ()
         key = str(extra.get("conversation_id") or f"dm:{extra.get('user_id')}")
         async with self._lock(key):
@@ -185,13 +179,7 @@ class DingTalkChannel(Channel):
         return "openapi"
 
     def _lock(self, key: str) -> asyncio.Lock:
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = self._locks[key] = asyncio.Lock()
-        self._locks.move_to_end(key)
-        while len(self._locks) > CACHE_MAX:
-            self._locks.popitem(last=False)
-        return lock
+        return self._locks.get(key)
 
     # -- 表情 -------------------------------------------------------------------------
     def received(self, extra: dict) -> None:

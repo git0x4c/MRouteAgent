@@ -177,3 +177,23 @@ async def test_a_notice_that_cannot_be_sent_is_dropped_not_retried(tmp_path):
     ch.fail = True
     await p.process(ev(1, "notice", trigger="assistant", text="巡检完成"))
     assert ch.sent == [] and ch.marks == [] and store.value == 1  # 编号照常落盘，不重试
+
+
+async def test_proactive_interim_flags_and_channel_capabilities(tmp_path):
+    from mrouteagent_messenger.channel import ChannelCapabilities
+
+    nl, ch, store, p = pump(tmp_path, progress_after=0.05)
+    ch.capabilities = ChannelCapabilities(max_length=200, length_unit="utf8_bytes", max_parts=3)
+    await p.process(ev(1, "turn_started"))
+    await asyncio.sleep(0.1)
+    await p.process(ev(2, "turn_finished", status="succeeded", result="中" * 90))
+    await p.process(ev(3, "turn_finished", trigger="schedule", status="succeeded", result="日报"))
+    await p.process(ev(4, "notice", trigger="assistant", text="告警"))
+    assert ch.sent_flags == [
+        (False, True),
+        (False, False),
+        (True, False),
+        (True, False),
+        (True, False),
+    ]
+    assert all(len(s["text"].encode("utf-8")) <= 200 for s in ch.sent)

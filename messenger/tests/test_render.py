@@ -48,3 +48,18 @@ def test_compose_text_with_quotes():
     assert compose_text(" hi ", None) == "hi"
     assert compose_text("看看", "第一行\n第二行") == "（引用了一条消息）\n> 第一行\n> 第二行\n\n看看"
     assert compose_text("", "").startswith("（引用了一条非文字消息")
+
+
+def test_split_reply_by_utf8_bytes_for_cjk_and_emoji():
+    line = "中" * 30 + "🚀" * 5 + "\n"
+    parts = split_reply(line * 40, limit=1800, max_parts=3, unit="utf8_bytes")
+    assert len(parts) == 3
+    assert all(len(p.encode("utf-8")) <= 1800 for p in parts)
+    assert parts[0].endswith("（1/3）") and parts[1].endswith("（2/3）")
+    assert TRUNCATED_NOTE not in parts[-1]
+
+    huge = ("汉" * 100 + "\n") * 100
+    parts2 = split_reply(huge, limit=2000, max_parts=3, unit="utf8_bytes")
+    assert len(parts2) == 3
+    assert TRUNCATED_NOTE in parts2[-1]
+    assert all(len(p.encode("utf-8")) <= 2000 for p in parts2)

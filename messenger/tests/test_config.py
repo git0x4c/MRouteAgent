@@ -74,3 +74,63 @@ def test_missing_and_broken_files(tmp_path):
     bad.write_text("[mrouteagent\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="不是合法的 TOML"):
         load(bad)
+
+
+WECOM_GOOD = {
+    "mrouteagent": {"url": "http://127.0.0.1:8730", "token": "t"},
+    "channels": [{"type": "wecom", "bot_id": "bot123", "secret": "sec456"}],
+}
+
+
+def test_wecom_config_defaults_and_mixed_channels(tmp_path):
+    cfg = parse(WECOM_GOOD, tmp_path / "c.toml")
+    (ch,) = cfg.channels
+    assert isinstance(ch, config.WeComConfig)
+    assert (ch.type, ch.source, ch.source_name, ch.bot_id, ch.secret, ch.ws_url) == (
+        "wecom", "wecom", "企业微信", "bot123", "sec456", config.DEFAULT_WECOM_WS_URL,
+    )
+    assert ch.block_users == frozenset() and ch.block_groups == frozenset()
+
+    mixed = parse({
+        "mrouteagent": {"url": "http://127.0.0.1:8730", "token": "t"},
+        "channels": [
+            GOOD["channels"][0],
+            {"type": "wecom", "source": "wecom-dev", "source_name": "企微研发",
+             "bot_id": "b1", "secret": "s1", "ws_url": "wss://private.example.com/ws",
+             "block_users": [" u1 "], "block_groups": [" g1 "]},
+        ],
+    }, tmp_path / "c.toml")
+    assert len(mixed.channels) == 2
+    assert isinstance(mixed.channels[0], config.DingTalkConfig)
+    assert isinstance(mixed.channels[1], config.WeComConfig)
+    assert mixed.channels[1].ws_url == "wss://private.example.com/ws"
+    assert mixed.channels[1].block_users == frozenset({"u1"})
+    assert mixed.channels[1].block_groups == frozenset({"g1"})
+
+
+@pytest.mark.parametrize("data, message", [
+    ({**WECOM_GOOD, "channels": [{"type": "wecom", "bot_id": "", "secret": "s"}]}, "bot_id"),
+    ({**WECOM_GOOD, "channels": [{"type": "wecom", "bot_id": "b", "secret": ""}]}, "secret"),
+    ({**WECOM_GOOD, "channels": [{"type": "wecom", "bot_id": "b", "secret": "s", "ws_url": "https://x"}]}, "wss://"),
+    ({**WECOM_GOOD, "channels": [{"type": "wecom", "bot_id": "b", "secret": "s", "client_id": "x"}]}, "不认识的键：client_id"),
+    ({**WECOM_GOOD, "channels": [
+        {**GOOD["channels"][0], "source": "shared"},
+        {"type": "wecom", "source": "shared", "bot_id": "b", "secret": "s"},
+    ]}, "重复"),
+])
+def test_invalid_wecom_configs_are_rejected(tmp_path, data, message):
+    with pytest.raises(ConfigError, match=message):
+        parse(data, tmp_path / "c.toml")
+
+
+def test_wecom_template(tmp_path):
+    path = tmp_path / "wecom.toml"
+    assert write_template(path, channel_type="wecom") is True
+    text = path.read_text(encoding="utf-8")
+    text = text.replace('token = ""', 'token = "tok"').replace('bot_id = ""', 'bot_id = "b1"').replace('secret = ""', 'secret = "s1"')
+    path.write_text(text, encoding="utf-8")
+    cfg = load(path)
+    (ch,) = cfg.channels
+    assert isinstance(ch, config.WeComConfig) and ch.source == "wecom" and ch.bot_id == "b1"
+    with pytest.raises(ConfigError, match="不支持的模板类型"):
+        config.render_template("slack")

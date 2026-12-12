@@ -26,28 +26,38 @@ HELP_TEXT = """\
 直接发文字就是在和 mrouteagent 对话；群里所有人共用一个会话。暂不支持图片和文件。"""
 
 
-def split_reply(text: str, limit: int = PART_LIMIT, max_parts: int = MAX_PARTS) -> list[str]:
-    """把一段回复拆成至多 max_parts 条、每条不超过 limit 个字符；再多就截断并注明。
-    尽量在换行处断开，免得把一行（或代码块里的一行）拦腰切开。"""
+def _measure(text: str, unit: str) -> int:
+    return len(text.encode("utf-8")) if unit == "utf8_bytes" else len(text)
+
+
+def _prefix(text: str, max_len: int, unit: str) -> str:
+    if unit == "utf8_bytes":
+        return text.encode("utf-8")[:max_len].decode("utf-8", errors="ignore")
+    return text[:max_len]
+
+
+def split_reply(text: str, limit: int = PART_LIMIT, max_parts: int = MAX_PARTS, *,
+                unit: str = "chars") -> list[str]:
     text = text or ""
-    if len(text) <= limit:
+    if _measure(text, unit) <= limit:
         return [text]
-    chunk = limit - 16  # 给每条末尾的「（1/3）」留位置
+    chunk = limit - (24 if unit == "utf8_bytes" else 16)
     parts: list[str] = []
     rest = text
     while rest and len(parts) < max_parts:
-        if len(rest) <= chunk:
+        if _measure(rest, unit) <= chunk:
             parts.append(rest)
             rest = ""
             break
-        cut = rest.rfind("\n", chunk // 2, chunk)
+        head = _prefix(rest, chunk, unit)
+        cut = head.rfind("\n", len(head) // 2)
         if cut <= 0:
-            cut = chunk
+            cut = len(head)
         parts.append(rest[:cut])
         rest = rest[cut:].lstrip("\n")
     if rest:
-        room = chunk - len(TRUNCATED_NOTE)
-        parts[-1] = parts[-1][:room] + TRUNCATED_NOTE
+        room = chunk - _measure(TRUNCATED_NOTE, unit)
+        parts[-1] = _prefix(parts[-1], room, unit) + TRUNCATED_NOTE
     if len(parts) > 1:
         total = len(parts)
         parts = [f"{p}\n\n（{i}/{total}）" if i < total else p for i, p in enumerate(parts, start=1)]

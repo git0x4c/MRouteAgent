@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import ConfigError, default_config_path, load, loose_permissions, write_template
+from .config import (CHANNEL_TYPES, ConfigError, default_config_path, load, loose_permissions, write_template)
 from .runner import check, serve
 
 log = logging.getLogger("mrouteagent_messenger")
@@ -24,14 +24,16 @@ LOG_BACKUPS = 5
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mrouteagent-messenger",
-        description="把通讯软件（目前是钉钉）的对话经接入接口接进 mrouteagent（ADR 0070）。")
+        description="把通讯软件（钉钉、企业微信等）的对话经接入接口接进 mrouteagent（ADR 0070）。")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", type=Path, default=None,
                         help="配置文件（默认 <MROUTEAGENT_HOME 或 ~/.mrouteagent>/messenger/config.toml）")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("run", help="前台运行（默认），Ctrl+C 停止")
-    sub.add_parser("init", help="生成配置模板（已存在时不覆盖）")
-    sub.add_parser("check", help="检查配置、mrouteagent 令牌和钉钉凭据，不连 Stream")
+    init_p = sub.add_parser("init", help="生成配置模板（已存在时不覆盖）")
+    init_p.add_argument("--channel", choices=CHANNEL_TYPES, default="dingtalk",
+                        help="生成哪种通道的配置模板（默认 dingtalk，模板内附带其它通道注释示例）")
+    sub.add_parser("check", help="检查配置、mrouteagent 令牌和各通道凭据")
     return parser
 
 
@@ -41,7 +43,7 @@ def main(argv: list[str] | None = None) -> None:
     path = args.config or default_config_path()
     command = args.command or "run"
     if command == "init":
-        sys.exit(_init(path))
+        sys.exit(_init(path, channel_type=args.channel))
     try:
         config = load(path)
     except ConfigError as e:
@@ -51,7 +53,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(_check(config))
     _setup_logging(config.home / "logs" / "messenger.log")
     if loose_permissions(config.path):
-        log.warning("配置文件 %s 里有令牌和钉钉凭据，但同组或其他人也能读写，建议 chmod 600", config.path)
+        log.warning("配置文件 %s 里有令牌和通道凭据，但同组或其他人也能读写，建议 chmod 600", config.path)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _raise_interrupt)
     log.info("mrouteagent-messenger %s 启动，配置 %s", __version__, config.path)
@@ -64,9 +66,10 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
 
 
-def _init(path: Path) -> int:
-    if write_template(path):
-        print(f"已生成配置模板 {path}（权限 600）。填好 [mrouteagent] 的 token 和钉钉的 client_id、client_secret 后运行"
+def _init(path: Path, *, channel_type: str = "dingtalk") -> int:
+    if write_template(path, channel_type=channel_type):
+        hint = ("bot_id、secret" if channel_type == "wecom" else "client_id、client_secret")
+        print(f"已生成配置模板 {path}（权限 600）。填好 [mrouteagent] 的 token 和通道的 {hint} 后运行"
               f" `mrouteagent-messenger check` 自检。")
         return 0
     print(f"{path} 已存在，没有改动。")

@@ -167,13 +167,13 @@ claude mcp add --transport http mrouteagent http://127.0.0.1:8730/mcp \
 - 每段对话对应一个会话，工作目录固定在 `<数据目录>/integrations` 下（群聊 `<来源>/<会话标识>`，单聊 `<来源>/<发送人 id>/<会话标识>`），不加载任何项目配置（项目 MCP、项目技能、项目说明文件）。这些会话不进对话页的列表，只在**接入**页只读显示；它们用的模型和开关统一由接入设置决定（开关和新建对话框的一样，少了图片和三个项目级开关），改了下一轮就生效。接入页的**提示词预览**按当前设置显示一轮会拿到的提示词（ADR 0058）。
 - mrouteagent 不管接入方的安全边界：模型的工具照旧不受限制，只把该用的群和人接进来、把 mrouteagent 放在只挂必要目录的环境里，是接入方的事。
 
-钉钉这一侧用本仓库的 `messenger/`（`mrouteagent-messenger`，ADR 0070）：它用自己的机器人经 Stream 直连钉钉，建机器人、配置文件和排错见它的 README。还有别的程序接同一个 mrouteagent 时来源不要重复，同一个机器人也不能被两个程序同时连。
+通讯软件这一侧用本仓库的 `messenger/`（`mrouteagent-messenger`，ADR 0070 / ADR 0117）：目前已支持钉钉（Stream）与企业微信智能机器人（WebSocket 长连接），均为主动出站直连，建机器人、配置文件和排错见它的 README。还有别的程序接同一个 mrouteagent 时来源不要重复，同一个机器人也不能被两个程序同时连。
 
 ```bash
-pip install -e ./messenger         # 独立的包
-mrouteagent-messenger init             # 生成 <数据目录>/messenger/config.toml
-mrouteagent-messenger check            # 检查配置、mrouteagent 令牌和钉钉凭据
-mrouteagent-messenger                  # 前台运行
+pip install -e ./messenger              # 独立的包
+mrouteagent-messenger init              # 生成 <数据目录>/messenger/config.toml（企微可用 --channel wecom）
+mrouteagent-messenger check             # 检查配置、mrouteagent 令牌和各通道凭据
+mrouteagent-messenger                   # 前台运行
 ```
 
 `scripts/dingtalk_delegate.py` 是另一个独立的钉钉扩展脚本：用本机已登录的 `dws` 命令行，把超时未回复的消息转成值守指令，经 `/api/assistants/webhook` 交给值守。只用 Python 标准库，配置和用法见 `scripts/dingtalk_delegate.md`。它看的是登录账号自己的消息，和 `messenger/` 的机器人 Stream 不冲突。

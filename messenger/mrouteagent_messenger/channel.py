@@ -33,6 +33,13 @@ class SendFailed(Exception):
     """回复最终没有发出去（已按通道自己的策略重试过）。"""
 
 
+@dataclass(frozen=True)
+class ChannelCapabilities:
+    max_length: int = 6000
+    length_unit: str = "chars"
+    max_parts: int = 3
+
+
 class Channel(abc.ABC):
     """一个通讯软件的一个机器人，对应 mrouteagent 里的一个来源。
 
@@ -42,6 +49,7 @@ class Channel(abc.ABC):
 
     source: str          # 在 mrouteagent 里的来源名
     source_name: str     # 来源显示名
+    capabilities: ChannelCapabilities = ChannelCapabilities()
 
     @abc.abstractmethod
     async def run(self, deliver: Deliver) -> None:
@@ -52,9 +60,8 @@ class Channel(abc.ABC):
         """附加字段是不是本通道生成的；不是的事件整条跳过，免得接手别的程序的轮次。"""
 
     @abc.abstractmethod
-    async def send(self, extra: dict, markdown: str, *, mention: bool = False, retry: bool = True) -> None:
-        """把一条 Markdown 发回附加字段指向的对话。mention 为真时在群里 @ 发这条消息的人；
-        retry 为假时只试一次。最终没发出去抛 SendFailed。"""
+    async def send(self, extra: dict, markdown: str, *, mention: bool = False, retry: bool = True,
+                   proactive: bool = False, interim: bool = False) -> None: ...
 
     @abc.abstractmethod
     def received(self, extra: dict) -> None:
